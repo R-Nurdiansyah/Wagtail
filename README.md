@@ -1,7 +1,7 @@
 ![Wagtail Logo](https://github.com/R-Nurdiansyah/Wagtail/blob/development/wagtail_logo_(29-7-2024).png?raw=true)
 
 # Wagtail
-_Version 1.2.1_
+_Version 1.2.2_
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19547170.svg)](https://doi.org/10.5281/zenodo.19547170)
 [![Databases](https://img.shields.io/badge/databases-10.5281%2Fzenodo.21817761-blue)](https://doi.org/10.5281/zenodo.21817761)
 
@@ -19,6 +19,8 @@ KEY FEATURES
 - Fast alignment with Minimap2/Mappy
 - Soft-fail system: samples that fail at any step are logged and skipped gracefully — the pipeline continues for all remaining samples. A sample whose marker is not a confident `OK` gets an empty `reference` and soft-fails downstream.
 - **Flexible result archiving**: optionally zip final results, selected intermediates, or the entire run during cleanup (`--archive-result`, `--archive-intermediate`, `--archive-all`)
+- **Re-map against a different database without re-denoising** (`--resume`): re-run only the alignment/taxonomy half on an existing run's Deblur outputs — no QIIME2 step, no raw reads. Everything needed sits in one directory (`4_qiime/`), which cleanup now keeps, so **any** finished run can be re-mapped later; each resume writes its own run directory, leaving the original intact for comparison. See [Resuming a run](#resuming-a-run-with-a-different-database)
+- **Any compatible reference database**: databases are resolved at runtime from filename patterns, so swapping in GreenGenes2, MFD, PR2, UNITE, MIDORI2 or a custom FASTA needs no pipeline change (the separate `--gg2` variant was removed in v1.2.2)
 - Comprehensive per-sample SQLite logging and metadata generation
 
 ## How to use
@@ -120,11 +122,14 @@ Wagtail needs 4 kinds of inputs to work:
    ```
 4. **sample_list** — a plain text file with one accession per line. The accessions must match those in the file_map.
 
+> [!NOTE]
+> A `--resume` run needs a different input set — no FASTQs and no file_map, just a finished run's `4_qiime/` directory plus a database and the sample list. See [Resuming a run](#resuming-a-run-with-a-different-database).
+
 ### Directories
 
 In the Wagtail directory, you will have several directories:
 1. `bin/` — Python scripts that implement Wagtail functionality
-2. `pipeline/` — the Snakemake file (`wagtail.smk`), `config.yaml`, shared bash helpers (`wagtail_functions.sh`), and the `envs/` directory with conda environment definitions
+2. `pipeline/` — the Snakemake files (`wagtail.smk` and `wagtail_resume.smk` for [resuming](#resuming-a-run-with-a-different-database)), `config.yaml`, shared bash helpers (`wagtail_functions.sh`), and the `envs/` directory with conda environment definitions
 3. `test/` — unit tests for Wagtail scripts and test data
 4. `data/` — example input data, filemap, and sample list
 
@@ -145,13 +150,24 @@ marker_log → manifest → import_and_qc → deblur
                               ┌────────────┴──────────────┐
                            export_all                 qiime_stats
                            ↙         ↘                    ↓
-                        mappy     (table_edit)    metadata_creation
-                          ↓            ↓          ↑
-                     extract_taxonomy ─┘          │
-                              ↓                   │ (mappy metadata)
-                              └───────────────────┘
+                        mappy     (table_edit)      (qc + deblur stats)
+                          ↓            ↓                  ↓
+                          │       extract_taxonomy   metadata_creation
+                          └──── (mappy metadata) ──────────┘
                                        ↓
-                                    cleanup
+                                 gather_data → cleanup
+```
+
+Everything `export_all` and `qiime_stats` produce lands in a single stage-4
+directory, `4_qiime/` — that directory is exactly what a `--resume` run needs
+(see [Resuming a run](#resuming-a-run-with-a-different-database)):
+
+```
+4_qiime/
+├── {sample}/dna-sequences.fasta          → mappy
+├── {sample}/{sample}_table_edit.tsv      → extract_taxonomy
+├── qc_stat/{sample}/stats.csv            → metadata_creation
+└── deblur_stat/{sample}/stats.csv        → metadata_creation
 ```
 
 | Step | Description |
@@ -161,10 +177,10 @@ marker_log → manifest → import_and_qc → deblur
 | `manifest` | Creates a QIIME2-format sample manifest from the file_map. |
 | `import_and_qc` | Imports the raw FASTQ into a QIIME2 artifact, then immediately quality-filters reads using `qiime quality-filter q-score`. The intermediate import artifact is kept in scratch space and never written to shared storage. |
 | `deblur` | Denoises reads: `denoise-16S` for 16S samples (uses QIIME2's built-in reference), `denoise-other` with an explicit reference for 18S / ITS / CO1. The reference is resolved at runtime from `{sample}_marker.json`. Wall-time scales automatically with retries (4 h → 8 h → 12 h). |
-| `export_all` | Exports representative ASV sequences as FASTA **and** exports the BIOM frequency table to TSV in a single job, eliminating one scheduler round-trip per sample. |
+| `export_all` | Exports representative ASV sequences as FASTA **and** converts the BIOM frequency table to the edited TSV in a single job, eliminating one scheduler round-trip per sample. Writes `4_qiime/{sample}/dna-sequences.fasta` and `4_qiime/{sample}/{sample}_table_edit.tsv`. The intermediate BIOM and raw converted table stay in scratch space (`TMPDIR`) — nothing downstream reads them. |
 | `mappy` | Aligns representative sequences to the marker-specific alignment database (resolved at runtime from `{sample}_marker.json`). |
 | `extract_taxonomy` | Combines alignment and frequency table into a condensed taxonomy profile, using the marker-specific taxonomy reference (resolved at runtime). |
-| `qiime_stats` | Extracts QC and deblur statistics from QIIME2 artifacts. |
+| `qiime_stats` | Exports QC and deblur statistics out of the QIIME2 artifacts into `4_qiime/qc_stat/{sample}/stats.csv` and `4_qiime/deblur_stat/{sample}/stats.csv`. The two need separate subdirectories because `qiime tools export` always writes a file named `stats.csv`. |
 | `metadata_creation` | Combines QC, deblur, and alignment metadata into a per-sample TSV. |
 | `cleanup` | Merges all per-sample SQLite logs into one and combines per-sample metadata. Optionally archives results into `.zip` files (see [Archiving results](#archiving-results)), then removes intermediate directories. At scale it gathers per-sample inputs via directory globs / `find` rather than expanding them onto the command line. |
 
@@ -217,6 +233,12 @@ run/run_name/
 │       ├── deblur.log
 │       ├── export_all.log
 │       └── *.benchmark.log
+├── 4_qiime/                    # KEPT since v1.2.2 — the --resume bundle
+│   ├── {sample}/
+│   │   ├── dna-sequences.fasta        # rep-seq FASTA  → mappy
+│   │   └── {sample}_table_edit.tsv    # edited table   → extract_taxonomy
+│   ├── qc_stat/{sample}/stats.csv     # QC stats       → metadata_creation
+│   └── deblur_stat/{sample}/stats.csv # Deblur stats   → metadata_creation
 ├── 6_condensed_wagtail/        # Taxonomy profiles per sample
 │   └── {sample}_condensed.tsv
 ├── 7_metadata/                 # Sample metadata
@@ -226,13 +248,26 @@ run/run_name/
 └── {run_name}_log.sql                 # SQLite execution log
 ```
 
-Intermediate directories (`1_marker_id/` through `5_taxonomy_wagtail/`) are cleaned up after the pipeline completes — unless you archive them first with `--archive-intermediate` / `--archive-all` (see [Archiving results](#archiving-results)). The intermediate QIIME2 import artifact (previously `1_import_wagtail/`) is written to per-sample scratch space (`TMPDIR`) and is never materialised on shared storage.
+After cleanup, `1_marker_id/`, `2_qc_wagtail/`, `3_deblur_wagtail/` and `5_taxonomy_wagtail/` are gone — unless you archive them first with `--archive-intermediate` / `--archive-all` (see [Archiving results](#archiving-results)). **`4_qiime/` is kept**, so the run can be re-mapped against a different database later without re-running Deblur; `--delete-4` removes it too. Several intermediates never reach shared storage at all: the QIIME2 import artifact (previously `1_import_wagtail/`) and, since v1.2.2, the BIOM table and raw converted TSV (previously `4_table_wagtail/`) are written to per-sample scratch space (`TMPDIR`).
+
+The full set of intermediate stages during a run:
+
+| Stage | Holds | Needed by `--resume`? |
+|-------|-------|----------------------|
+| `1_marker_id/`, `1_marker_logged/`, `1_manifest/` | marker JSONs, log sentinels, QIIME2 manifests | no (regenerated) |
+| `2_qc_wagtail/` | `{sample}-filtered.qza`, `{sample}-qc-stats.qza` | no |
+| `3_deblur_wagtail/` | `{sample}-rep-seqs.qza`, `-table.qza`, `-deblur-stats.qza` | no |
+| **`4_qiime/`** | **rep-seq FASTA, edited table TSV, QC + deblur `stats.csv`** | **yes — kept by default; this is the whole resume bundle** |
+| `5_taxonomy_wagtail/` | `{sample}_alignment.tsv`, `{sample}_metadata.tsv` from `mappy` | no (regenerated against the new database) |
+
+Stage 4 is a single directory containing exactly the resume inputs and nothing else, so `--archive-intermediate 4` zips precisely what a later re-map needs.
 
 ### Key output files
 - `{sample}_condensed.tsv` — taxonomic profile with abundances for one sample
 - `{run_name}_full_metadata.tsv` — combined metadata for all samples in the run
 - `{run_name}_marker_summary.tsv` — sample → status → amplicon table from marker identification
 - `{run_name}_log.sql` — SQLite database with per-sample execution status for every pipeline step
+- `4_qiime/` — retained inputs for [resuming this run](#resuming-a-run-with-a-different-database) against another database
 
 ### Executing Wagtail
 
@@ -243,6 +278,28 @@ run_name: "my_analysis"
 sample_list: "/absolute/path/to/sample_list.txt"
 file_map: "/absolute/path/to/file_map.txt"
 ```
+
+#### `wagtail.py` flags
+
+`wagtail.py` consumes the flags below and forwards **everything else verbatim to Snakemake**, so `-c 8`, `--use-conda`, `-n` (dry run), `-p` (print shell commands), `-r` (explain why each job runs) and friends all work as usual.
+
+| Flag | Applies to | Description |
+|------|-----------|-------------|
+| `--amplicon 16S\|18S\|ITS\|CO1` | both | Force one amplicon, skipping auto-detection. **Required** with `--resume`. |
+| `--run-name NAME` | both | Override `run_name` from the config file — i.e. where results are written. |
+| `--resume` | — | Run the second half only, against a different database. See [Resuming a run](#resuming-a-run-with-a-different-database). |
+| `--from-run NAME` | resume | **Required** with `--resume`: the finished run whose `4_qiime/` is read. Must differ from the output run. |
+| `--previous-metadata PATH` | resume | Override the auto-detected source metadata for the QC/Deblur columns. Rarely needed. |
+| `--delete-4` | normal run | Let cleanup delete `4_qiime/` too. The run can then no longer be resumed. |
+| `--archive-result` | both | Zip `0_`, `6_`, `7_` → `{run_name}_final_results.zip` |
+| `--archive-intermediate N` | both | Zip the listed intermediate stages (`all`, or any of `1`–`5`) → `{run_name}_intermediate.zip` |
+| `--archive-all` | both | Zip everything (`0_`–`7_`) → `{run_name}_all_results.zip` |
+| `--db-dir PATH` | both | Use a database directory other than `database/`. |
+| `--check-db` | — | Validate databases and exit. See [Check databases](#check-databases---check-db). |
+| `--list-db` | — | List detected database files and exit. |
+| `--version` | — | Print the Wagtail version and exit. |
+
+Flags override the config file, so `source_run:`, `amplicon:`, `previous_metadata:` and `delete_4:` can equally live in `config.yaml`.
 
 #### Single run (no batching)
 
@@ -279,11 +336,6 @@ Using the wrapper script (recommended):
 python wagtail.py --use-conda -c 8 --configfile pipeline/config.yaml
 ```
 
-Or with the GreenGenes2 database variant:
-```bash
-python wagtail.py --gg2 --use-conda -c 8 --configfile pipeline/config.yaml
-```
-
 Or directly with Snakemake:
 ```bash
 snakemake --use-conda -c 8 -s pipeline/wagtail.smk --configfile pipeline/config.yaml
@@ -303,12 +355,15 @@ If it is the first time you execute Wagtail, Snakemake will create the conda env
 
 #### Archiving results
 
-By default, `cleanup` deletes the intermediate stage directories (`1_marker_id/` through `5_taxonomy_wagtail/`) and keeps only the final outputs (`0_logs_wagtail/`, `6_condensed_wagtail/`, `7_metadata/`). You can optionally bundle outputs into `.zip` archives by passing flags to `wagtail.py`; archiving happens during cleanup, before intermediates are deleted.
+By default, `cleanup` deletes `1_marker_id/`, `2_qc_wagtail/`, `3_deblur_wagtail/` and `5_taxonomy_wagtail/`, and **keeps `4_qiime/`** along with the final outputs (`0_logs_wagtail/`, `6_condensed_wagtail/`, `7_metadata/`). Stage 4 is the `--resume` bundle, so keeping it means any finished run can be re-mapped against a different database later without having planned for it. Pass `--delete-4` to remove it too — leaner runs, but that run can no longer be resumed without re-running Deblur.
+
+You can additionally bundle outputs into `.zip` archives; archiving happens during cleanup, before anything is deleted.
 
 | Flag | What it archives | Output file |
 |------|------------------|-------------|
 | `--archive-result` | Final results: the `0_`, `6_`, and `7_` directories | `{run_name}_final_results.zip` |
 | `--archive-intermediate all` | All intermediates (`1_`–`5_`) | `{run_name}_intermediate.zip` |
+| `--archive-intermediate 4` | Stage 4 only (`4_qiime/`) — the `--resume` bundle | `{run_name}_intermediate.zip` |
 | `--archive-intermediate 1,3,5` | Only the listed intermediate stages (any of `1`–`5`; comma- or space-separated) | `{run_name}_intermediate.zip` |
 | `--archive-all` | Everything (`0_` through `7_`) | `{run_name}_all_results.zip` |
 
@@ -317,6 +372,12 @@ The flags can be combined, and the `.zip` files are written into the run directo
 ```bash
 # Keep a zipped copy of the final results
 python wagtail.py --archive-result --use-conda -c 8 --configfile pipeline/config.yaml
+
+# Zip the resume bundle as well as keeping it on disk
+python wagtail.py --archive-intermediate 4 --use-conda -c 8 --configfile pipeline/config.yaml
+
+# Lean run: zip stage 4, then delete it (no resume later without re-running Deblur)
+python wagtail.py --archive-intermediate 4 --delete-4 --use-conda -c 8 --configfile pipeline/config.yaml
 
 # Archive selected intermediates (stages 1, 3 and 5) before they are deleted
 python wagtail.py --archive-intermediate 1,3,5 --use-conda -c 8 --configfile pipeline/config.yaml
@@ -327,6 +388,67 @@ python wagtail.py --archive-all --use-conda -c 8 --configfile pipeline/config.ya
 
 > Note: the `--archive-*` flags are handled by `wagtail.py`; they are not available when invoking `snakemake` directly.
 
+#### Resuming a run with a different database
+
+Denoising is the expensive part of Wagtail; alignment and taxonomy assignment are cheap by comparison. `--resume` re-runs **only the second half** — `mappy → extract_taxonomy → metadata_creation → cleanup` — on the Deblur outputs of an existing run, so you can swap the reference database and get new taxonomy profiles without touching the raw reads or QIIME2. It uses `pipeline/wagtail_resume.smk` and needs no `file_map` and no QIIME2 environment.
+
+A resume **reads one run and writes another**:
+
+```
+run/zymo/4_qiime/   ──read──▶   resume   ──write──▶   run/zymo_gg2/
+   (--from-run)                                        (--run-name)
+```
+
+The source run is never modified, so the original taxonomy profiles survive and you can compare databases side by side. The two names must differ: pointing both at one directory is what makes Snakemake find the original `6_`/`7_`/`0_` outputs already present and report *"nothing to be done"*. Both `wagtail.py` and the Snakefile refuse that up front.
+
+```
+prepare_markers → mappy → extract_taxonomy ──┐
+                    └───→ metadata_creation ──┴→ gather_data → cleanup
+```
+
+**Inputs.** Everything required lives in the source run's **`4_qiime/`** directory. For every sample in `sample_list`, under `run/<from-run>/`:
+
+| | Path | Used by | Produced in the source run by |
+|---|---|---|---|
+| required | `4_qiime/{sample}/dna-sequences.fasta` | `mappy` | `export_all` |
+| required | `4_qiime/{sample}/{sample}_table_edit.tsv` | `extract_taxonomy` | `export_all` |
+| auto | `7_metadata/{from-run}_full_metadata.tsv` | `metadata_creation` | `cleanup` |
+
+Nothing in the resume pipeline can produce these. Since v1.2.2 cleanup keeps `4_qiime/`, so any finished run is resumable; older runs need it unpacked from `<run>_intermediate.zip`, and a run cleaned with `--delete-4` cannot be resumed. The Snakefile checks for the directory and says so at parse time rather than failing per sample.
+
+Also required:
+
+- `--from-run NAME` — the finished run to read. Results go to `--run-name` (or `run_name:` in the config), which must differ.
+- `--amplicon 16S|18S|ITS|CO1` — **mandatory**. A resume always follows a completed run, so the amplicon is known; there is no auto-detection and `all` is rejected. `prepare_markers` writes a forced `{sample}_marker.json` for every sample from this value.
+- `database/` must contain **exactly one** `{amplicon}_database*` file (and at most one `{amplicon}_taxonomy*`). If the old and new databases are both present, reference resolution finds two matches and every sample soft-fails at `mappy`. Move the old one out and confirm with `python wagtail.py --check-db --amplicon 16S`.
+
+**Metadata needs no flag.** The source run's `7_metadata/<from-run>_full_metadata.tsv` is picked up automatically when present. Its QC and Deblur columns are recovered per sample and joined to the new alignment statistics; the old mapping columns (`total reads`, `mapped reads`, `unmapped reads`, `mapping percentage`, `average mapq`) are replaced. When it is absent, `7_metadata/` holds mapping statistics only — the taxonomy profiles in `6_condensed_wagtail/` are identical either way. `--previous-metadata PATH` overrides the default if you want a different run's columns.
+
+**Cleanup is unremarkable.** The output run contains only this resume's own products, so cleanup deletes `1_`–`5_` there exactly as the main pipeline does. The source run's `4_qiime/` is in a different directory and is never touched, so you can resume the same source as many times as you like.
+
+```bash
+# Re-map run "zymo" with a new 16S database -> results in run/zymo_gg2/
+python wagtail.py --resume --from-run zymo --run-name zymo_gg2 \
+    --amplicon 16S --use-conda -c 8 --configfile pipeline/config.yaml
+
+# Same source again with a third database -> run/zymo_mfd/, both earlier runs intact
+python wagtail.py --resume --from-run zymo --run-name zymo_mfd \
+    --amplicon 16S --use-conda -c 8 --configfile pipeline/config.yaml
+
+# Take the QC/Deblur columns from somewhere other than the source run
+python wagtail.py --resume --from-run zymo --run-name zymo_gg2 --amplicon 16S \
+    --previous-metadata /path/to/other/7_metadata/other_full_metadata.tsv \
+    --use-conda -c 8 --configfile pipeline/config.yaml
+```
+
+`config.yaml` needs only `sample_list` and a `run_name` (`file_map` is ignored). `source_run:`, `amplicon:` and `previous_metadata:` may be set there instead of on the command line; the flags override the file.
+
+> [!TIP]
+> Because each resume writes its own run directory, there is no `--forceall` dance and no risk of overwriting an earlier result. Name the output after the database (`zymo_gg2`, `zymo_mfd`) and the runs sit side by side for comparison.
+
+> [!NOTE]
+> A sample that failed Deblur in the source run has an empty `dna-sequences.fasta`; `mappy` detects this and soft-fails it, so it ends up in the SQLite log as `FAILED` at `mappy` rather than crashing the run. Samples missing from the previous metadata get empty QC/Deblur columns (the combined table stays rectangular).
+
 #### Batch processing
 
 `batch_run_wagtail.py` splits a large accession list into fixed-size batches, writes a per-batch `config_batch_NNN.yaml`, and runs Wagtail on each batch — locally or by submitting to a cluster with `mqsub`. Each batch runs as its own Wagtail run named `<run_name_prefix>_batch_NNN`, with outputs under `run/<run_name_prefix>_batch_NNN/`.
@@ -334,7 +456,7 @@ python wagtail.py --archive-all --use-conda -c 8 --configfile pipeline/config.ya
 **WHEN TO USE BATCH PROCESSING**
 - Large datasets (>1000 samples)
 - Cluster computing environments (e.g. QUT Aqua)
-- Need to resume interrupted runs
+- Need to pick up interrupted runs where they left off (this is Snakemake's incremental re-run; it is distinct from `--resume`, which re-maps a finished run against a new database)
 - Want to process samples in manageable chunks
 
 **STEP 1: PREPARE SAMPLE NAME/ACCESSION LIST**
@@ -568,7 +690,7 @@ Database directory: /path/to/database
 
 ```bash
 python wagtail.py --version
-# Wagtail 1.2
+# Wagtail 1.2.2
 ```
 
 ### Troubleshooting
@@ -605,6 +727,24 @@ The best hit fraction was below the confidence threshold (default 0.60). The sam
    → Verify input FASTQ files are valid and non-empty\
    → Check the reference database format\
    → Review log files in `0_logs_wagtail/{sample}/`
+
+**RESUME ISSUES**
+
+6. `--resume` reports "Nothing to be done (all requested files are present and up to date)"\
+   → The output run already holds finished `6_`/`7_`/`0_` results, so Snakemake has nothing to build. This happens when the resume reads and writes the *same* run.\
+   → Give the output a new name: `--from-run zymo --run-name zymo_gg2`. v1.2.2 refuses the two being equal, so an up-to-date message now means the output run genuinely completed already — pick another `--run-name`, or add `--forceall` to redo it in place.\
+   → `-r` (`--reason`) makes Snakemake print why each job is or is not scheduled.
+
+7. `MissingInputException` on `mappy` for `4_qiime/{sample}/dna-sequences.fasta`\
+   → Check *which run directory* the path names. If it is the **output** run, the resume is reading the wrong place — confirm `--from-run` is set and that the Snakefile in use is v1.2.2 (`grep -c source_dir pipeline/wagtail_resume.smk` should be non-zero).\
+   → If it is the **source** run, that run's `4_qiime/` really is missing: it predates v1.2.2, or was cleaned with `--delete-4`. Unpack it from `{run_name}_intermediate.zip`, or re-run the first half.
+
+8. Every sample soft-fails at `mappy` right after a database swap\
+   → `resolve_reference.py` requires **exactly one** `{amplicon}_database*` in `database/`. With the old and new database both present it matches two, returns an empty reference, and each sample soft-fails. The reason is in `0_logs_wagtail/{sample}/mappy.log`.\
+   → Move the old file out, then `python wagtail.py --check-db --amplicon 16S`.
+
+9. Resumed metadata has only mapping columns\
+   → The QC/Deblur columns come from the source run's `7_metadata/{from-run}_full_metadata.tsv`, which is picked up automatically when present. If that run was archived without `7_`, or the file was never produced, pass `--previous-metadata PATH` explicitly. Taxonomy profiles in `6_condensed_wagtail/` are unaffected either way.
 
 GETTING HELP
 1. Run `python wagtail.py --check-db` to verify all databases are present and correctly formatted

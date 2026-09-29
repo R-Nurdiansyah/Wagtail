@@ -14,13 +14,20 @@ Run for a single amplicon only (16S, 18S, ITS, or CO1):
     python wagtail.py --amplicon 16S --use-conda -c 8 --configfile pipeline/config.yaml
     python wagtail.py --amplicon ITS --use-conda -c 8 --configfile pipeline/config.yaml
 
-Use GreenGenes2 database variant:
-    python wagtail.py --gg2 --use-conda -c 8 --configfile pipeline/config.yaml
-
-Resume from intermediate results (runs the second half: mappy → end) using
-pipeline/wagtail_resume.smk — see that file's header for the required inputs:
-    python wagtail.py --resume --use-conda -c 8 --configfile pipeline/config.yaml
-    python wagtail.py --resume --amplicon ITS --use-conda -c 8 ...   # regenerate markers
+Re-map a finished run against a different database (runs the second half:
+mappy → end) using pipeline/wagtail_resume.smk. A resume READS the finished
+run's 4_qiime/ and WRITES to a NEW run directory, so the original results stay
+intact and Snakemake does not just report "nothing to be done":
+    # reads run/zymo/4_qiime/, writes run/zymo_gg2/
+    python wagtail.py --resume --from-run zymo --run-name zymo_gg2 \
+        --amplicon 16S --use-conda -c 8 --configfile pipeline/config.yaml
+  --from-run   MANDATORY on resume: the finished run to read 4_qiime/ from.
+  --run-name   overrides config.yaml's run_name (where results are written).
+               Must differ from --from-run.
+  --amplicon   MANDATORY on resume (the original run already established it).
+  --previous-metadata  OPTIONAL override; by default the source run's
+               7_metadata/<from-run>_full_metadata.tsv is used when present,
+               so QC/deblur columns carry over with no flag at all.
 
 Archive run outputs during cleanup (any combination):
     # final results only (0_/6_/7_) → <run>_final_results.zip
@@ -31,6 +38,11 @@ Archive run outputs during cleanup (any combination):
     python wagtail.py --archive-intermediate 2 4   --use-conda -c 8 ...
     # everything (0_..7_) → <run>_all_results.zip
     python wagtail.py --archive-all --use-conda -c 8 --configfile pipeline/config.yaml
+
+Stage 4 (4_qiime/) is KEPT by cleanup so any finished run can be resumed later.
+Pass --delete-4 to remove it too (leaner runs, but no resume without re-running
+Deblur):
+    python wagtail.py --delete-4 --use-conda -c 8 --configfile pipeline/config.yaml
 
 Scan database directory for required files and validate taxonomy TSVs:
     python wagtail.py --check-db
@@ -59,11 +71,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_DIR   = os.path.join(BASE_DIR, "database")
 SMK_DIR  = os.path.join(BASE_DIR, "pipeline")
 SMK_FILE   = os.path.join(SMK_DIR, "wagtail.smk")
-SMK_GG2    = os.path.join(SMK_DIR, "wagtail_gg2.smk")
 SMK_RESUME = os.path.join(SMK_DIR, "wagtail_resume.smk")
 BIN_DIR    = os.path.join(BASE_DIR, "bin")
 
-VERSION = "1.2"
+VERSION = "1.2.2"
 
 # ── database specification ────────────────────────────────────────────────────
 MARKERS = ["16S", "18S", "ITS", "CO1"]
@@ -75,7 +86,8 @@ DB_SPECS = [
     ("taxonomy",       "_taxonomy*",  False, "Taxonomy reference (mappy + extract_taxonomy)"),
 ]
 
-# Legacy aliases that have always meant --gg2.
+# Removed in v1.2.2 — kept only so these exit with a migration message instead of
+# being forwarded to Snakemake as an unrecognised argument.
 _GG2_ALIASES = ("--gg2", "--greengenes", "--greengenes2", "--green_genes")
 
 
@@ -165,8 +177,11 @@ class Options:
     active_markers: list[str]         # markers the db commands operate on
     check_db: bool
     list_db: bool
-    use_gg2: bool
     use_resume: bool                  # run the resume pipeline (second half)
+    from_run: str | None              # --resume only: run to read 4_qiime/ from
+    run_name: str | None              # override config.yaml's run_name (output run)
+    previous_metadata: str | None     # --resume only: overrides the source run's default
+    delete_4: bool                    # let cleanup delete 4_qiime/ too (default: keep)
     archive_result: bool
     archive_all: bool
     archive_intermediate: str | None  # None | 'all' | '1,3,5'
@@ -181,6 +196,14 @@ class Options:
         overrides = []
         if self.amplicon:
             overrides.append(f"amplicon={self.amplicon}")
+        if self.from_run:
+            overrides.append(f"source_run={self.from_run}")
+        if self.run_name:
+            overrides.append(f"run_name={self.run_name}")
+        if self.previous_metadata:
+            overrides.append(f"previous_metadata={self.previous_metadata}")
+        if self.delete_4:
+            overrides.append("delete_4=true")
         if self.archive_result:
             overrides.append("archive_result=true")
         if self.archive_all:
@@ -206,8 +229,11 @@ def parse_options(argv: list[str]) -> Options:
         active_markers       = active_markers,
         check_db             = bool(_pop_flag(args, "--check-db")),
         list_db              = bool(_pop_flag(args, "--list-db")),
-        use_gg2              = _pop_any_flag(args, _GG2_ALIASES),
         use_resume           = bool(_pop_flag(args, "--resume")),
+        from_run             = _pop_flag(args, "--from-run", has_value=True),
+        run_name             = _pop_flag(args, "--run-name", has_value=True),
+        previous_metadata    = _pop_flag(args, "--previous-metadata", has_value=True),
+        delete_4             = bool(_pop_flag(args, "--delete-4")),
         archive_result       = bool(_pop_flag(args, "--archive-result")),
         archive_all          = bool(_pop_flag(args, "--archive-all")),
         archive_intermediate = _pop_archive_intermediate(args),
@@ -353,19 +379,16 @@ def _check_taxonomy_formats(taxonomy_ok: list[str]) -> list[str]:
 
 # ── pipeline runner ───────────────────────────────────────────────────────────
 
-def _select_snakefile(use_gg2: bool, use_resume: bool) -> str:
-    """Pick the Snakefile for this run. --resume takes precedence over --gg2."""
-    if use_resume:
-        return SMK_RESUME
-    return SMK_GG2 if use_gg2 else SMK_FILE
+def _select_snakefile(use_resume: bool) -> str:
+    """Pick the Snakefile for this run."""
+    return SMK_RESUME if use_resume else SMK_FILE
 
 
-def run_pipeline(snakemake_args: list[str], use_gg2: bool = False,
-                 use_resume: bool = False) -> None:
+def run_pipeline(snakemake_args: list[str], use_resume: bool = False) -> None:
     """Invoke the Snakemake CLI in-process with the chosen Snakefile."""
     args = list(snakemake_args)
     if not any(a in ("-s", "--snakefile") for a in args):
-        smk = _select_snakefile(use_gg2, use_resume)
+        smk = _select_snakefile(use_resume)
         if not os.path.isfile(smk):
             _die(f"Snakefile not found: {smk}")
         args = ["-s", smk] + args
@@ -390,7 +413,48 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Wagtail {VERSION}")
         return 0
 
+    if _pop_any_flag(argv, _GG2_ALIASES):
+        _die("--gg2 was removed in v1.2.2: reference databases are resolved at "
+             "runtime, so there is no separate GreenGenes2 pipeline. Put the GG2 "
+             "files in database/ under the normal 16S_database* / 16S_taxonomy* "
+             "names and run without the flag.")
+
     opts = parse_options(argv)
+
+    # A resume always follows a vanilla run, so the amplicon is already known;
+    # wagtail_resume.smk has no auto-detect path and will refuse to parse
+    # without it. Fail here with a clearer message than the WorkflowError.
+    if opts.use_resume and not opts.amplicon:
+        _die("--resume requires --amplicon 16S|18S|ITS|CO1 "
+             "(the amplicon of the vanilla run you are resuming).")
+    # A resume READS one run and WRITES another. Without that split, Snakemake
+    # finds the original run's 6_/7_/0_ outputs already present and reports
+    # "nothing to be done" — and never even mentions the inputs, because an
+    # up-to-date branch is pruned before input existence is checked.
+    if opts.use_resume and not opts.from_run:
+        _die("--resume requires --from-run NAME — the finished run whose "
+             "4_qiime/ is read. Results go to a DIFFERENT run: set --run-name, "
+             "or run_name in the config file.")
+    if opts.from_run and not opts.use_resume:
+        _die("--from-run only applies with --resume.")
+    if opts.from_run and opts.run_name and opts.from_run == opts.run_name:
+        _die(f"--from-run and --run-name are both {opts.from_run!r}. A resume must "
+             "write to a different run directory than it reads, or Snakemake "
+             "treats the original run's results as up to date and does nothing. "
+             f"Try --run-name {opts.from_run}_<database>.")
+    # When --run-name is omitted the output name comes from the config file,
+    # which is not parsed here; wagtail_resume.smk makes the authoritative check.
+    if opts.delete_4 and opts.use_resume:
+        _die("--delete-4 applies to a normal run, not --resume (a resume never "
+             "writes 4_qiime/ into its own run directory).")
+    if opts.previous_metadata:
+        if not opts.use_resume:
+            _die("--previous-metadata only applies with --resume.")
+        if not os.path.isfile(opts.previous_metadata):
+            _die(f"--previous-metadata file not found: {opts.previous_metadata}")
+        # Make it absolute now: the .smk resolves relative paths against its own
+        # cwd, which need not be where the user invoked wagtail.py.
+        opts.previous_metadata = os.path.abspath(opts.previous_metadata)
 
     # Database-inspection commands short-circuit the pipeline.
     if opts.check_db:
@@ -400,7 +464,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Forward to Snakemake, injecting the config overrides built from our flags.
     run_pipeline(opts.snakemake_args + opts.config_overrides(),
-                 use_gg2=opts.use_gg2, use_resume=opts.use_resume)
+                 use_resume=opts.use_resume)
     return 0
 
 

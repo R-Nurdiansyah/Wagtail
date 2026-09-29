@@ -16,4 +16,19 @@ file_map: "data/zymo_file_map.txt"
 # marker_id (recommended for mixed runs).
 # Set to a specific marker to force the entire run to one amplicon type
 # Accepted values: 16S | 18S | ITS | CO1 | all
+# NOTE: on `wagtail.py --resume` the amplicon is REQUIRED and "all" is rejected.
 #amplicon: "all"
+
+# Resume only (required): the finished run whose 4_qiime/ is read. Results are
+# written to run_name above, which MUST be different. Same as --from-run.
+#source_run: "old_run"
+
+# Resume only (optional OVERRIDE): path to a <run>_full_metadata.tsv whose
+# QC/deblur columns are joined to the new mappy metadata. You rarely need this —
+# by default the source run's own 7_metadata/<source_run>_full_metadata.tsv is
+# used when present, and metadata is mappy-only when it is not.
+#previous_metadata: "run/old_run/7_metadata/old_run_full_metadata.tsv"
+
+# Normal runs only (optional): let cleanup delete 4_qiime/ too. Default is to
+# keep it so the run can be resumed against another database. Same as --delete-4.
+#delete_4: false

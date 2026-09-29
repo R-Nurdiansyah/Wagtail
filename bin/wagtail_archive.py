@@ -6,8 +6,10 @@ deleted).
 
 The run directory holds the numbered stage folders:
     0_logs_wagtail  1_marker_id  1_manifest  2_qc_wagtail  3_deblur_wagtail
-    4_rep_seqs_wagtail  4_table_wagtail  5_taxonomy_wagtail  6_condensed_wagtail
-    7_metadata
+    4_qiime  5_taxonomy_wagtail  6_condensed_wagtail  7_metadata
+
+Stage 4 (4_qiime) holds exactly what a `--resume` run needs, so
+`--archive-intermediate 4` is the resume bundle.
 Folders are selected by their leading "<digit>_" prefix (any "*_tmp" scratch
 folder is always skipped).
 

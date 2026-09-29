@@ -1,4 +1,32 @@
 # Wagtail pipeline v1.2
+# Changes in v1.2.2 (resume-input consolidation):
+#   - cleanup now KEEPS 4_qiime/ (deletes 1_, 2_, 3_, 5_). Stage 4 is the
+#     --resume bundle; deleting it by default meant you had to predict, before
+#     the first run, that you might later want to re-map against a different
+#     database. `--delete-4` restores the old behaviour for lean runs.
+#   - Stage 4 is now a single `4_qiime/` directory holding EXACTLY what a
+#     `--resume` run needs, and nothing else:
+#         4_qiime/{sample}/dna-sequences.fasta        (mappy input)
+#         4_qiime/{sample}/{sample}_table_edit.tsv    (extract_taxonomy input)
+#         4_qiime/qc_stat/{sample}/stats.csv          (metadata_creation input)
+#         4_qiime/deblur_stat/{sample}/stats.csv      (metadata_creation input)
+#     table_edit.tsv used to be written into 5_taxonomy_wagtail/ by a stage-4
+#     rule, and the two stats.csv files into 2_/3_; a resume therefore had to
+#     reach into three stages. `--archive-intermediate 4` is now precisely the
+#     resume bundle. qc and deblur keep separate subdirs because `qiime tools
+#     export` always writes a fixed `stats.csv`.
+#   - export_all's BIOM + converted table TSV moved to TMPDIR: they are scratch
+#     on the way to table_edit.tsv and nothing downstream reads them (same
+#     treatment the import artifact got in v1.2). 4_table_wagtail/ is gone.
+#   - deblur and qiime_stats now `mkdir -p $TMPDIR` before using it. They only
+#     worked because `manifest` happens to create 0_tmp/{sample}/ unconditionally
+#     — an invisible cross-rule dependency that broke any entry point skipping
+#     manifest (e.g. the resume pipeline).
+#   - cleanup's full_metadata header is now taken from the same sorted list that
+#     supplies the bodies (was: an arbitrary file via `find -print -quit`).
+#   - wagtail_gg2.smk removed: reference databases are swappable at runtime, so a
+#     per-database Snakefile is redundant. It had also fallen back to the v1.1
+#     rule layout. Use the normal pipeline with GreenGenes2 files in database/.
 # Changes from v1.1:
 #   - marker_id is now a single BATCHED plain RULE over the whole sample list
 #     (no longer a checkpoint): identify_amplicon.py loads each database once and
@@ -62,6 +90,12 @@ def _truthy(v) -> bool:
 ARCHIVE_RESULT       = _truthy(config.get("archive_result", ""))   # zip 0_/6_/7_
 ARCHIVE_ALL          = _truthy(config.get("archive_all", ""))      # zip 0_..7_
 ARCHIVE_INTERMEDIATE = str(config.get("archive_intermediate", "")).strip()  # "" | "all" | "1,3,5"
+
+# Stage 4 (4_qiime/) is the --resume bundle, so cleanup KEEPS it by default:
+# otherwise re-mapping a finished run against another database would require
+# having predicted that need before the first run. --delete-4 opts out for
+# leaner runs (the rep-seq FASTAs are the bulk at high sample counts).
+DELETE_4 = _truthy(config.get("delete_4", ""))
 
 def _archive_cli() -> str:
     """Build the wagtail_archive.py flag string for the configured options. Empty = no archiving."""
@@ -464,7 +498,7 @@ rule deblur:
             && wagtail_log_fail {params.sqlite_db} {wildcards.filename} {params.rule_name} {log} {params.annotation} \
             && wagtail_cleanup {log} && exit 0
 
-        export TMPDIR={params.tmpdir}
+        export TMPDIR={params.tmpdir}; mkdir -p $TMPDIR
         # Resolve marker + deblur reference at runtime from this sample's JSON
         # (16S → empty reference, deblur_all.py uses QIIME2's built-in for 16S).
         MARKER=$(python {params.resolver} --marker-json {params.marker_json} \
@@ -502,12 +536,15 @@ rule export_all:
         representative = f"{run_dir}/{run_name}/3_deblur_wagtail/{{filename}}-rep-seqs.qza",
         table          = f"{run_dir}/{run_name}/3_deblur_wagtail/{{filename}}-table.qza"
     output:
-        seqs_dir  = directory(f"{run_dir}/{run_name}/4_rep_seqs_wagtail/{{filename}}"),
-        fasta     = f"{run_dir}/{run_name}/4_rep_seqs_wagtail/{{filename}}/dna-sequences.fasta",
-        folder    = directory(f"{run_dir}/{run_name}/4_table_wagtail/{{filename}}_biom"),
-        biom      = f"{run_dir}/{run_name}/4_table_wagtail/{{filename}}_biom/{{filename}}.biom",
-        table_tsv = f"{run_dir}/{run_name}/4_table_wagtail/{{filename}}_table.tsv",
-        edited    = f"{run_dir}/{run_name}/5_taxonomy_wagtail/{{filename}}/{{filename}}_table_edit.tsv"
+        # Only the two artifacts a --resume needs are materialised here. The BIOM
+        # and the raw converted table are scratch on the way to table_edit.tsv:
+        # nothing downstream reads them, so they stay in TMPDIR and never reach
+        # shared storage (same treatment as the import artifact in v1.2). This
+        # keeps 4_qiime == exactly the resume bundle, so `--archive-intermediate 4`
+        # is precise.
+        seqs_dir = directory(f"{run_dir}/{run_name}/4_qiime/{{filename}}"),
+        fasta    = f"{run_dir}/{run_name}/4_qiime/{{filename}}/dna-sequences.fasta",
+        edited   = f"{run_dir}/{run_name}/4_qiime/{{filename}}/{{filename}}_table_edit.tsv"
     wildcard_constraints:
         filename = r"[^\.]+"
     params:
@@ -538,13 +575,19 @@ rule export_all:
         LOGGER={params.logger}
         CHECKER={params.checker}
         wagtail_check_upstream {params.sqlite_db} {wildcards.filename} {params.upstream} \
-            "{output.fasta} {output.biom} {output.table_tsv} {output.edited}" \
-            && mkdir -p {output.seqs_dir} {output.folder} \
-            && touch {output.fasta} {output.biom} {output.table_tsv} {output.edited} \
+            "{output.fasta} {output.edited}" \
+            && mkdir -p {output.seqs_dir} \
+            && touch {output.fasta} {output.edited} \
             && wagtail_log_fail {params.sqlite_db} {wildcards.filename} {params.rule_name} {log} {params.annotation} \
             && wagtail_cleanup {log} && exit 0
 
         export TMPDIR={params.tmpdir}; mkdir -p $TMPDIR
+        mkdir -p {output.seqs_dir}
+
+        # Scratch-only intermediates (see the output block).
+        biom_dir=$TMPDIR/{wildcards.filename}_biom
+        table_tsv=$TMPDIR/{wildcards.filename}_table.tsv
+
         set +e
         python {params.script_seqs} \
             --input-path  {input.representative} \
@@ -555,18 +598,18 @@ rule export_all:
         if [[ $status -eq 0 ]]; then
             {{ python {params.script_biom} \
                 --input-path   {input.table} \
-                --output-path  {output.folder} \
+                --output-path  $biom_dir \
                 --new-filename {params.name} \
-            && biom convert -i {output.biom} -o {output.table_tsv} --to-tsv \
-            && tail -n +3 {output.table_tsv} > {output.edited}; }} &>> {log}
+            && biom convert -i $biom_dir/{params.name} -o $table_tsv --to-tsv \
+            && tail -n +3 $table_tsv > {output.edited}; }} &>> {log}
             status=$?
         fi
         set -e
 
         if [[ $status -ne 0 ]]; then
-            mkdir -p {output.seqs_dir} {output.folder}
+            mkdir -p {output.seqs_dir}
             wagtail_log_fail {params.sqlite_db} {wildcards.filename} {params.rule_name} {log} {params.annotation}
-            touch {output.fasta} {output.biom} {output.table_tsv} {output.edited}
+            touch {output.fasta} {output.edited}
         else
             wagtail_log_ok {params.sqlite_db} {wildcards.filename} {params.rule_name} {log}
         fi
@@ -578,7 +621,7 @@ rule export_all:
 rule mappy:
     group: "wagtail"
     input:
-        F   = f"{run_dir}/{run_name}/4_rep_seqs_wagtail/{{filename}}/dna-sequences.fasta",
+        F   = f"{run_dir}/{run_name}/4_qiime/{{filename}}/dna-sequences.fasta",
     output:
         align = f"{run_dir}/{run_name}/5_taxonomy_wagtail/{{filename}}/{{filename}}_alignment.tsv",
         meta  = f"{run_dir}/{run_name}/5_taxonomy_wagtail/{{filename}}/{{filename}}_metadata.tsv"
@@ -642,7 +685,7 @@ rule extract_taxonomy:
     group: "wagtail"
     input:
         align       = f"{run_dir}/{run_name}/5_taxonomy_wagtail/{{filename}}/{{filename}}_alignment.tsv",
-        table       = f"{run_dir}/{run_name}/5_taxonomy_wagtail/{{filename}}/{{filename}}_table_edit.tsv",
+        table       = f"{run_dir}/{run_name}/4_qiime/{{filename}}/{{filename}}_table_edit.tsv",
     output:
         condensed = f"{run_dir}/{run_name}/6_condensed_wagtail/{{filename}}_condensed.tsv"
     wildcard_constraints:
@@ -714,10 +757,13 @@ rule qiime_stats:
         qc     = f"{run_dir}/{run_name}/2_qc_wagtail/{{filename}}-qc-stats.qza",
         deblur = f"{run_dir}/{run_name}/3_deblur_wagtail/{{filename}}-deblur-stats.qza"
     output:
-        qc_dir      = directory(f"{run_dir}/{run_name}/2_qc_wagtail/{{filename}}"),
-        deblur_dir  = directory(f"{run_dir}/{run_name}/3_deblur_wagtail/{{filename}}"),
-        final_qc    = f"{run_dir}/{run_name}/2_qc_wagtail/{{filename}}/stats.csv",
-        final_deblur= f"{run_dir}/{run_name}/3_deblur_wagtail/{{filename}}/stats.csv"
+        # Export targets ARE the declared stats paths: `qiime tools export` writes
+        # a fixed `stats.csv`, so qc and deblur each need their own subdir under
+        # 4_qiime (a shared dir would have them overwrite each other).
+        qc_dir      = directory(f"{run_dir}/{run_name}/4_qiime/qc_stat/{{filename}}"),
+        deblur_dir  = directory(f"{run_dir}/{run_name}/4_qiime/deblur_stat/{{filename}}"),
+        final_qc    = f"{run_dir}/{run_name}/4_qiime/qc_stat/{{filename}}/stats.csv",
+        final_deblur= f"{run_dir}/{run_name}/4_qiime/deblur_stat/{{filename}}/stats.csv"
     wildcard_constraints:
         filename = r"[^\.]+"
     params:
@@ -762,7 +808,7 @@ rule qiime_stats:
             exit 0
         fi
 
-        export TMPDIR={params.tmpdir}
+        export TMPDIR={params.tmpdir}; mkdir -p $TMPDIR
         set +e
         python {params.script} \
             --input-qc     {input.qc}     --output-qc     {output.qc_dir} \
@@ -786,8 +832,8 @@ rule qiime_stats:
 rule metadata_creation:
     group: "wagtail"
     input:
-        final_qc    = f"{run_dir}/{run_name}/2_qc_wagtail/{{filename}}/stats.csv",
-        final_deblur= f"{run_dir}/{run_name}/3_deblur_wagtail/{{filename}}/stats.csv",
+        final_qc    = f"{run_dir}/{run_name}/4_qiime/qc_stat/{{filename}}/stats.csv",
+        final_deblur= f"{run_dir}/{run_name}/4_qiime/deblur_stat/{{filename}}/stats.csv",
         final_mappy = f"{run_dir}/{run_name}/5_taxonomy_wagtail/{{filename}}/{{filename}}_metadata.tsv"
     output:
         directory = directory(f"{run_dir}/{run_name}/7_metadata/{{filename}}"),
@@ -878,7 +924,8 @@ rule cleanup:
         metadata_dir   = f"{run_dir}/{run_name}/7_metadata",
         archive_script = f"{script_dir}/wagtail_archive.py",
         archive_cli    = _archive_cli(),     # "" → no archiving requested
-        run_name       = run_name
+        run_name       = run_name,
+        delete_4       = "1" if DELETE_4 else "0"
     conda:
         "envs/mappy.yaml"
     log:
@@ -898,21 +945,29 @@ rule cleanup:
         sleep 2
 
         # Step 2: Merge per-sample metadata into one file.
-        #   Header: from the first file via `find -print -quit` (NOT `find | sort |
-        #   head`, which SIGPIPEs `sort` under `set -o pipefail` once its output
-        #   exceeds the pipe buffer at large sample counts → silent cleanup failure).
-        #   Bodies: `find | sort | while read` drains every line (no early pipe
-        #   close → SIGPIPE-safe) and keeps no path list on a command line.
+        #   The sorted file list is materialised ONCE into a temp file, then read
+        #   from disk for both the header and the bodies. That fixes two things:
+        #     - the header now comes from the SAME file that supplies the first
+        #       body row (previously `find -print -quit` picked an arbitrary file
+        #       in directory order while bodies were sorted — if per-sample column
+        #       sets ever diverge, the header silently mismatches the rows);
+        #     - reading from a file, not a pipe, cannot SIGPIPE `sort` under
+        #       `set -o pipefail` at large sample counts (the old failure mode
+        #       that made cleanup fail silently).
+        #   Still ARG_MAX-safe: no path list ever reaches a command line.
         (
-            first_meta=$(find {params.metadata_dir} -mindepth 2 -name '*_metadata.tsv' -type f -print -quit)
-            if [[ -n "$first_meta" ]]; then
+            meta_list=$(mktemp)
+            find {params.metadata_dir} -mindepth 2 -name '*_metadata.tsv' -type f \
+                | sort > "$meta_list"
+            if [[ -s "$meta_list" ]]; then
+                IFS= read -r first_meta < "$meta_list"
                 head -n 1 "$first_meta" > {output.full_metadata}
-                find {params.metadata_dir} -mindepth 2 -name '*_metadata.tsv' -type f \
-                    | sort | while IFS= read -r f; do tail -n +2 -q "$f"; done \
+                while IFS= read -r f; do tail -n +2 -q "$f"; done < "$meta_list" \
                     >> {output.full_metadata}
             else
                 : > {output.full_metadata}
             fi
+            rm -f "$meta_list"
         ) &> {log.full_metadata}
 
         # Step 3: Drop the scratch dir, then (optionally) archive. 0_tmp is
@@ -930,8 +985,15 @@ rule cleanup:
             echo "No archiving requested" &> {log.archive}
         fi
 
-        # Step 4: Delete the intermediate stage directories (1-5)
-        rm -rf {params.target}/[1-5]_*
+        # Step 4: Delete the intermediate stage directories. 4_qiime/ is spared —
+        # it is the --resume bundle, and keeping it means any finished run can be
+        # re-mapped against a different database later without re-running Deblur.
+        rm -rf {params.target}/1_* {params.target}/2_* {params.target}/3_* {params.target}/5_*
+        if [[ "{params.delete_4}" == "1" ]]; then
+            rm -rf {params.target}/4_*
+            echo "Cleanup completed (4_qiime deleted: --delete-4; this run can no longer be resumed)" &> {log.cleaning}
+        else
+            echo "Cleanup completed (4_qiime kept for --resume; pass --delete-4 to remove)" &> {log.cleaning}
+        fi
         touch {output.cleanup_done}
-        echo "Cleanup completed" &> {log.cleaning}
         """
