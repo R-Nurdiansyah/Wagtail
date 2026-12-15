@@ -94,9 +94,20 @@ def calculate_avg_read_length(extracted):
     logging.info(f"Average read length: {avg_read_length:.2f} basepairs")
     return avg_read_length
 
-def deblur(input, avg_read_length, threads, representative, table, stats, reference, marker):
-    """Run qiime deblur denoise-16S for 16S samples, denoise-other for all others."""
+def deblur(input, avg_read_length, threads, representative, table, stats, reference, marker,
+           max_trim_length=0, timeout_hours=0):
+    """Run qiime deblur denoise-16S for 16S samples, denoise-other for all others.
+
+    max_trim_length > 0 caps the trim length. Deblur's runtime grows with the
+    number of unique reads, and long trims keep the error-prone 3' ends that
+    turn one true sequence into many uniques.
+    timeout_hours > 0 kills deblur (and the aligners it spawns) after that long,
+    so one pathological sample soft-fails instead of holding the whole batch.
+    """
     trim_length = int(avg_read_length - 10)
+    if max_trim_length and trim_length > max_trim_length:
+        logging.info(f"trim_length {trim_length} capped at --max-trim-length {max_trim_length}")
+        trim_length = int(max_trim_length)
     logging.info(f"Marker: {marker}  |  trim_length: {trim_length}")
 
     if marker == "16S":
@@ -127,8 +138,19 @@ def deblur(input, avg_read_length, threads, representative, table, stats, refere
             f" --o-stats {stats}"
         )
 
+    if timeout_hours:
+        # GNU timeout signals the whole process group, so deblur's sortmerna /
+        # mafft / vsearch children die too; -k escalates to SIGKILL after 60 s.
+        seconds = int(float(timeout_hours) * 3600)
+        qiime_command = f"timeout -k 60 {seconds} {qiime_command}"
+
     logging.info(f"Running: {qiime_command}")
-    subprocess.run(qiime_command, shell=True, check=True)
+    try:
+        subprocess.run(qiime_command, shell=True, check=True)
+    except subprocess.CalledProcessError as e:
+        if timeout_hours and e.returncode in (124, 137):
+            logging.error(f"deblur timed out after {timeout_hours} h (--timeout-hours)")
+        raise
 
 if __name__ == "__main__":
     parent_parser = argparse.ArgumentParser()
@@ -144,6 +166,10 @@ if __name__ == "__main__":
     parent_parser.add_argument('--representative', '-r', help='output: representative seqs from deblur', required=True)
     parent_parser.add_argument('--table', '-a', help='output: frequency table from deblur', required=True)
     parent_parser.add_argument('--stats', '-s', help='output: deblur stats for metadata', required=True)
+    parent_parser.add_argument('--max-trim-length', type=int, default=0,
+                               help='cap the trim length (default 0 = no cap: average read length - 10)')
+    parent_parser.add_argument('--timeout-hours', type=float, default=0,
+                               help='kill deblur after this many hours and fail the sample (default 0 = no limit)')
     args = parent_parser.parse_args()
 
     # Setup logging
@@ -158,4 +184,5 @@ if __name__ == "__main__":
     # Run the Qiime export command
     extracted = run_qiime_export(args.input, args.output_path)
     avg_read_length = calculate_avg_read_length(extracted)
-    deblur(args.input, avg_read_length, args.threads, args.representative, args.table, args.stats, args.reference, args.marker)
+    deblur(args.input, avg_read_length, args.threads, args.representative, args.table, args.stats, args.reference, args.marker,
+           max_trim_length=args.max_trim_length, timeout_hours=args.timeout_hours)

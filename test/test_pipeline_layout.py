@@ -26,6 +26,7 @@ from pathlib import Path
 PIPELINE_DIR = Path(__file__).resolve().parents[1] / "pipeline"
 MAIN_SMK = PIPELINE_DIR / "wagtail.smk"
 RESUME_SMK = PIPELINE_DIR / "wagtail_resume.smk"
+COMMON_SMK = PIPELINE_DIR / "common.smk"   # rules shared by both, via include:
 
 RETIRED_STAGE_NAMES = ("4_rep_seqs_wagtail", "4_table_wagtail")
 
@@ -117,30 +118,57 @@ class TestFullMetadataHeaderIsDeterministic(unittest.TestCase):
 
     `find -print -quit` returns whatever the filesystem hands back first, while the
     bodies were concatenated in sorted order — so the header could come from a
-    different file than the first data row. Both Snakefiles have their own cleanup
-    rule and drifted apart once already.
+    different file than the first data row. The single cleanup rule lives in
+    common.smk, shared by both Snakefiles.
     """
 
     def test_no_snakefile_picks_the_header_with_print_quit(self):
-        for smk in (MAIN_SMK, RESUME_SMK):
+        for smk in (MAIN_SMK, RESUME_SMK, COMMON_SMK):
             with self.subTest(snakefile=smk.name):
                 self.assertNotIn(
                     "-print -quit", code_only(read(smk)),
                     f"{smk.name}: header file is chosen nondeterministically")
 
-    def test_every_snakefile_materialises_the_sorted_list_once(self):
+    def test_cleanup_materialises_the_sorted_list_once(self):
+        text = read(COMMON_SMK)
+        self.assertIn("meta_list=$(mktemp)", text)
+        # header from the first real sample-id line, not a failed sample's file
+        self.assertIn('[[ "$hdr" == sample-id* ]] && break', text)
+        self.assertIn('rm -f "$meta_list"', text)
+
+
+class TestSharedRulesLiveInCommon(unittest.TestCase):
+    """extract_taxonomy / gather_data / cleanup exist once, in common.smk."""
+
+    SHARED = ("extract_taxonomy", "gather_data", "cleanup")
+
+    def test_both_snakefiles_include_common(self):
         for smk in (MAIN_SMK, RESUME_SMK):
             with self.subTest(snakefile=smk.name):
-                text = read(smk)
-                self.assertIn("meta_list=$(mktemp)", text)
-                self.assertIn('read -r first_meta < "$meta_list"', text)
-                self.assertIn('rm -f "$meta_list"', text)
+                self.assertIn('include: "common.smk"', code_only(read(smk)))
+                # included rules come first, so rule all must say it is the target
+                self.assertIn("default_target: True", code_only(read(smk)))
+
+    def test_shared_rules_are_defined_only_in_common(self):
+        for rule in self.SHARED:
+            pattern = re.compile(rf"^rule {rule}:", re.MULTILINE)
+            with self.subTest(rule=rule):
+                self.assertRegex(read(COMMON_SMK), pattern)
+                for smk in (MAIN_SMK, RESUME_SMK):
+                    self.assertNotRegex(read(smk), pattern,
+                                        f"{smk.name} redefines {rule}")
+
+    def test_extract_taxonomy_fails_without_a_taxonomy_reference(self):
+        # Running without -r writes database IDs as taxonomy and logs OK.
+        code = code_only(read(COMMON_SMK))
+        self.assertIn('if [[ -z "$REF" ]]; then', code)
+        self.assertNotIn('if [[ -n "$REF" ]]; then', code)
 
 
 class TestStageFourIsOneTree(unittest.TestCase):
 
     def test_retired_stage_four_names_are_gone(self):
-        for smk in (MAIN_SMK, RESUME_SMK):
+        for smk in (MAIN_SMK, RESUME_SMK, COMMON_SMK):
             text = read(smk)
             for name in RETIRED_STAGE_NAMES:
                 with self.subTest(snakefile=smk.name, name=name):
@@ -153,7 +181,7 @@ class TestStageFourIsOneTree(unittest.TestCase):
     def test_vanilla_cleanup_keeps_stage_four(self):
         # 4_qiime/ is the resume bundle: cleanup must delete 1_,2_,3_,5_ but not
         # 4_ unless --delete-4 was passed.
-        code = code_only(read(MAIN_SMK))
+        code = code_only(read(COMMON_SMK))
         self.assertNotIn("rm -rf {params.target}/[1-5]_*", code,
                          "the blanket 1-5 delete also removes 4_qiime/")
         self.assertIn("rm -rf {params.target}/1_* {params.target}/2_* "
@@ -172,22 +200,23 @@ class TestStageFourIsOneTree(unittest.TestCase):
 class TestResumeReadsStageFour(unittest.TestCase):
 
     def test_resume_inputs_come_from_4_qiime(self):
-        text = unbrace(read(RESUME_SMK))
-        self.assertIn("4_qiime/{filename}/dna-sequences.fasta", text)
-        self.assertIn("4_qiime/{filename}/{filename}_table_edit.tsv", text)
+        self.assertIn("4_qiime/{filename}/dna-sequences.fasta",
+                      unbrace(read(RESUME_SMK)))
+        # extract_taxonomy (common.smk) reads the table from QIIME_DIR
+        self.assertIn("{QIIME_DIR}/{filename}/{filename}_table_edit.tsv",
+                      unbrace(read(COMMON_SMK)))
 
     def test_resume_reads_the_source_run_not_its_own_output_run(self):
         # The whole point of the split: reading and writing the same run makes
         # Snakemake see the original results as up to date and do nothing.
         code = unbrace(code_only(read(RESUME_SMK)))
-        for path in ("4_qiime/{filename}/dna-sequences.fasta",
-                     "4_qiime/{filename}/{filename}_table_edit.tsv"):
-            matches = [l for l in code.splitlines() if path in l]
-            with self.subTest(path=path):
-                self.assertTrue(matches, f"no rule declares {path}")
-                for line in matches:
-                    self.assertIn("{source_dir}", line)
-                    self.assertNotIn("{run_name}", line)
+        matches = [l for l in code.splitlines()
+                   if "4_qiime/{filename}/dna-sequences.fasta" in l]
+        self.assertTrue(matches, "no rule declares the rep-seq FASTA")
+        for line in matches:
+            self.assertIn("{source_dir}", line)
+            self.assertNotIn("{run_name}", line)
+        self.assertIn('QIIME_DIR = f"{source_dir}/4_qiime"', code)
 
     def test_resume_rejects_a_source_run_equal_to_the_output_run(self):
         self.assertIn("SOURCE_RUN == run_name", read(RESUME_SMK))
@@ -195,17 +224,16 @@ class TestResumeReadsStageFour(unittest.TestCase):
     def test_resume_has_no_delete_inputs_gate(self):
         # Removed with the split: the output run holds only this run's products.
         self.assertNotIn("delete_inputs", code_only(read(RESUME_SMK)))
-        self.assertIn("rm -rf {params.target}/[1-5]_*", code_only(read(RESUME_SMK)))
 
     def test_resume_and_main_agree_on_the_shared_stage_four_paths(self):
         # The two Snakefiles must name these identically or a resume reads paths
         # the vanilla run never wrote.
         main, resume = unbrace(read(MAIN_SMK)), unbrace(read(RESUME_SMK))
-        for path in ("4_qiime/{filename}/dna-sequences.fasta",
-                     "4_qiime/{filename}/{filename}_table_edit.tsv"):
-            with self.subTest(path=path):
-                self.assertIn(path, main)
-                self.assertIn(path, resume)
+        self.assertIn("4_qiime/{filename}/dna-sequences.fasta", main)
+        self.assertIn("4_qiime/{filename}/dna-sequences.fasta", resume)
+        # export_all writes the table where common.smk's QIIME_DIR points
+        self.assertIn("{run_name}/4_qiime/{filename}/{filename}_table_edit.tsv", main)
+        self.assertIn('QIIME_DIR = f"{run_dir}/{run_name}/4_qiime"', code_only(main))
 
     def test_resume_has_no_qiime_stats_rule(self):
         # Removed: QC/deblur stats no longer come from a QIIME2 step on resume.

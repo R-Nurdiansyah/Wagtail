@@ -21,13 +21,15 @@ def process_alignment(input, reference, alignment_output, metadata_output, sampl
     result_per_i = {}
     for name, seq, qual in mp.fastx_read(input, read_comment=False):
         # Perform alignment and store results
-        for hits in ref.map(seq):
+        # mappy yields no hits at all for an unmapped read
+        hits_list = list(ref.map(seq))
+        if not hits_list:
+            alignment_counter['unmapped'] += 1
+        for hits in hits_list:
             if hits.is_primary:
                 result_per_i[name] = (hits.ctg)
                 alignment_counter['mapped'] += 1
                 total_mapq += hits.mapq
-            elif hits.ctg is None:
-                alignment_counter['unmapped'] += 1
         #else non primaru but mapped to something else (secondary, supplementary)
         
     #record the ctg_counts dictionary to a tsv file using polars

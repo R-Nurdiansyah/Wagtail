@@ -1,7 +1,7 @@
 ![Wagtail Logo](https://github.com/R-Nurdiansyah/Wagtail/blob/development/wagtail_logo_(29-7-2024).png?raw=true)
 
 # Wagtail
-_Version 1.2.2_
+_Version 1.2.3_
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19547170.svg)](https://doi.org/10.5281/zenodo.19547170)
 [![Databases](https://img.shields.io/badge/databases-10.5281%2Fzenodo.21817761-blue)](https://doi.org/10.5281/zenodo.21817761)
 
@@ -26,6 +26,43 @@ KEY FEATURES
 ## How to use
 Wagtail is built on Snakemake so executing the tool should be based on how Snakemake is executed. Make sure Snakemake is installed in the system before using it.
 Please check [Snakemake documentation](https://snakemake.readthedocs.io/en/stable/index.html) for further reading on Snakemake execution.
+
+### Quick run (TL;DR)
+
+Run every command from the Wagtail root directory. `wagtail.py` passes any flag it does not know straight to Snakemake, so `-c 8`, `--use-conda` and `-n` (dry run) all work. Details for each mode are further down.
+
+```bash
+# 0. One-time setup: create the folders, put the databases in database/, then check them
+mkdir -p database run
+python wagtail.py --check-db                 # or: --check-db --amplicon 16S
+python wagtail.py --list-db                  # show which file is used for what
+
+# 1. Try the bundled Zymo example (16S). data/zymo_filemap.txt holds absolute
+#    paths from the author's machine, so point them at your copy first.
+sed -i "s#\S*/data/Zymo/#$PWD/data/Zymo/#" data/zymo_filemap.txt
+python wagtail.py --amplicon 16S --use-conda -c 8 --configfile config.yaml
+
+# 2. Your own data: set run_name, sample_list and file_map in config.yaml, then
+python wagtail.py --use-conda -c 8 --configfile config.yaml -n     # dry run: list the jobs only
+python wagtail.py --use-conda -c 8 --configfile config.yaml        # auto-detect the marker per sample
+python wagtail.py --amplicon ITS --use-conda -c 8 --configfile config.yaml   # force one marker
+
+# 3. Re-map a finished run against a new database (no re-denoising, writes a NEW run)
+python wagtail.py --resume --from-run my_run --run-name my_run_gg2 \
+    --amplicon 16S --use-conda -c 8 --configfile config.yaml
+
+# 4. Archive during cleanup (combine as needed)
+python wagtail.py --archive-result --use-conda -c 8 --configfile config.yaml        # zip 0_, 6_, 7_
+python wagtail.py --archive-intermediate 4 --delete-4 --use-conda -c 8 --configfile config.yaml  # zip, then drop 4_qiime/
+
+# 5. Large datasets: split into batches and run locally or on the cluster (mqsub)
+python batch_run_wagtail.py -a samples.txt -b 500 -o batches -l batches.log \
+    -f file_map.txt -p wagtail.py -r my_project --execution-mode cluster -c 16 -m 32 -t 72
+
+python wagtail.py --version
+```
+
+Results land in `run/<run_name>/`: taxonomy profiles in `6_condensed_wagtail/`, metadata in `7_metadata/`, and the per-sample SQLite log in `0_logs_wagtail/`.
 
 ### Prerequisites
 - Snakemake installed
@@ -71,6 +108,17 @@ Wagtail v1.2 requires marker-specific databases placed in the `database/` direct
 > [10.5281/zenodo.21817761](https://doi.org/10.5281/zenodo.21817761).
 > To check and adapt your own database, see
 > [`edit_db_wagtail.ipynb`](edit_db_wagtail.ipynb).
+
+> [!TIP]
+> **Faster `mappy`: use a prebuilt index.** Given a FASTA, `mappy` rebuilds the
+> minimap2 index for every sample. A `{marker}_database*.mmi` built once with the
+> same `sr` preset gives identical alignments and loads in seconds. Put it in
+> `database/` **instead of** the FASTA (both together match the pattern twice):
+> ```bash
+> python -c "import mappy; mappy.Aligner('16S_database.fasta.gz', preset='sr', fn_idx_out='16S_database.mmi')"
+> ```
+> In auto-detect mode `marker_id` loads the same file and cannot apply its own
+> smaller minimizer window (`w=19`) to a prebuilt index, so its memory use rises.
 
 #### Taxonomy file format
 
@@ -129,7 +177,7 @@ Wagtail needs 4 kinds of inputs to work:
 
 In the Wagtail directory, you will have several directories:
 1. `bin/` — Python scripts that implement Wagtail functionality
-2. `pipeline/` — the Snakemake files (`wagtail.smk` and `wagtail_resume.smk` for [resuming](#resuming-a-run-with-a-different-database)), `config.yaml`, shared bash helpers (`wagtail_functions.sh`), and the `envs/` directory with conda environment definitions
+2. `pipeline/` — the Snakemake files (`wagtail.smk`, `wagtail_resume.smk` for [resuming](#resuming-a-run-with-a-different-database), and `common.smk` with the rules both share), shared bash helpers (`wagtail_functions.sh`), and the `envs/` directory with conda environment definitions. The run configuration, `config.yaml`, sits in the Wagtail root directory.
 3. `test/` — unit tests for Wagtail scripts and test data
 4. `data/` — example input data, filemap, and sample list
 
@@ -271,13 +319,22 @@ Stage 4 is a single directory containing exactly the resume inputs and nothing e
 
 ### Executing Wagtail
 
-Check `pipeline/config.yaml` before running:
+Check `config.yaml` before running:
 
 ```yaml
 run_name: "my_analysis"
 sample_list: "/absolute/path/to/sample_list.txt"
 file_map: "/absolute/path/to/file_map.txt"
 ```
+
+Optional deblur speed limits, both off unless set:
+
+```yaml
+deblur_max_trim_length: 250   # cap the trim length (default: average read length - 10)
+deblur_timeout_hours: 6       # fail a sample at deblur if it runs longer than this
+```
+
+Deblur's runtime grows with the number of unique reads. Long trims keep the error-prone read ends, which turn each true sequence into many uniques, so capping the trim length is the biggest lever. It changes the ASV length, so use the same value across runs you compare. The timeout does not change any sample that finishes in time; a sample that hits it is logged as FAILED at `deblur`.
 
 #### `wagtail.py` flags
 
@@ -322,7 +379,7 @@ sample002
 
 **STEP 2: CONFIGURE**
 
-Edit `pipeline/config.yaml`:
+Edit `config.yaml`:
 ```yaml
 run_name: "my_analysis"
 sample_list: "/path/to/sample_list.txt"
@@ -333,19 +390,19 @@ file_map: "/path/to/file_map.txt"
 
 Using the wrapper script (recommended):
 ```bash
-python wagtail.py --use-conda -c 8 --configfile pipeline/config.yaml
+python wagtail.py --use-conda -c 8 --configfile config.yaml
 ```
 
 Or directly with Snakemake:
 ```bash
-snakemake --use-conda -c 8 -s pipeline/wagtail.smk --configfile pipeline/config.yaml
+snakemake --use-conda -c 8 -s pipeline/wagtail.smk --configfile config.yaml
 ```
 
 **STEP 4: CHECK RESULTS**
 
 Results will be in `run/my_analysis/`:
 ```
-0_logs_wagtail/[run_name]_[date]_log.sql   # full execution log
+0_logs_wagtail/[run_name]_log.sql          # full execution log
 6_condensed_wagtail/                       # taxonomy profiles per sample
 7_metadata/                                # metadata and combined results
 ```
@@ -371,19 +428,19 @@ The flags can be combined, and the `.zip` files are written into the run directo
 
 ```bash
 # Keep a zipped copy of the final results
-python wagtail.py --archive-result --use-conda -c 8 --configfile pipeline/config.yaml
+python wagtail.py --archive-result --use-conda -c 8 --configfile config.yaml
 
 # Zip the resume bundle as well as keeping it on disk
-python wagtail.py --archive-intermediate 4 --use-conda -c 8 --configfile pipeline/config.yaml
+python wagtail.py --archive-intermediate 4 --use-conda -c 8 --configfile config.yaml
 
 # Lean run: zip stage 4, then delete it (no resume later without re-running Deblur)
-python wagtail.py --archive-intermediate 4 --delete-4 --use-conda -c 8 --configfile pipeline/config.yaml
+python wagtail.py --archive-intermediate 4 --delete-4 --use-conda -c 8 --configfile config.yaml
 
 # Archive selected intermediates (stages 1, 3 and 5) before they are deleted
-python wagtail.py --archive-intermediate 1,3,5 --use-conda -c 8 --configfile pipeline/config.yaml
+python wagtail.py --archive-intermediate 1,3,5 --use-conda -c 8 --configfile config.yaml
 
 # Archive the entire run into one zip
-python wagtail.py --archive-all --use-conda -c 8 --configfile pipeline/config.yaml
+python wagtail.py --archive-all --use-conda -c 8 --configfile config.yaml
 ```
 
 > Note: the `--archive-*` flags are handled by `wagtail.py`; they are not available when invoking `snakemake` directly.
@@ -420,7 +477,7 @@ Also required:
 
 - `--from-run NAME` — the finished run to read. Results go to `--run-name` (or `run_name:` in the config), which must differ.
 - `--amplicon 16S|18S|ITS|CO1` — **mandatory**. A resume always follows a completed run, so the amplicon is known; there is no auto-detection and `all` is rejected. `prepare_markers` writes a forced `{sample}_marker.json` for every sample from this value.
-- `database/` must contain **exactly one** `{amplicon}_database*` file (and at most one `{amplicon}_taxonomy*`). If the old and new databases are both present, reference resolution finds two matches and every sample soft-fails at `mappy`. Move the old one out and confirm with `python wagtail.py --check-db --amplicon 16S`.
+- `database/` must contain **exactly one** `{amplicon}_database*` file and **exactly one** `{amplicon}_taxonomy*` file. If the old and new databases are both present, reference resolution finds two matches and every sample soft-fails at `mappy` (or at `extract_taxonomy` for a duplicated taxonomy file). Move the old one out and confirm with `python wagtail.py --check-db --amplicon 16S`.
 
 **Metadata needs no flag.** The source run's `7_metadata/<from-run>_full_metadata.tsv` is picked up automatically when present. Its QC and Deblur columns are recovered per sample and joined to the new alignment statistics; the old mapping columns (`total reads`, `mapped reads`, `unmapped reads`, `mapping percentage`, `average mapq`) are replaced. When it is absent, `7_metadata/` holds mapping statistics only — the taxonomy profiles in `6_condensed_wagtail/` are identical either way. `--previous-metadata PATH` overrides the default if you want a different run's columns.
 
@@ -429,16 +486,16 @@ Also required:
 ```bash
 # Re-map run "zymo" with a new 16S database -> results in run/zymo_gg2/
 python wagtail.py --resume --from-run zymo --run-name zymo_gg2 \
-    --amplicon 16S --use-conda -c 8 --configfile pipeline/config.yaml
+    --amplicon 16S --use-conda -c 8 --configfile config.yaml
 
 # Same source again with a third database -> run/zymo_mfd/, both earlier runs intact
 python wagtail.py --resume --from-run zymo --run-name zymo_mfd \
-    --amplicon 16S --use-conda -c 8 --configfile pipeline/config.yaml
+    --amplicon 16S --use-conda -c 8 --configfile config.yaml
 
 # Take the QC/Deblur columns from somewhere other than the source run
 python wagtail.py --resume --from-run zymo --run-name zymo_gg2 --amplicon 16S \
     --previous-metadata /path/to/other/7_metadata/other_full_metadata.tsv \
-    --use-conda -c 8 --configfile pipeline/config.yaml
+    --use-conda -c 8 --configfile config.yaml
 ```
 
 `config.yaml` needs only `sample_list` and a `run_name` (`file_map` is ignored). `source_run:`, `amplicon:` and `previous_metadata:` may be set there instead of on the command line; the flags override the file.

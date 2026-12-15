@@ -8,11 +8,11 @@ Wagtail-specific flags and forwards everything else, unchanged, to Snakemake.
 Usage
 -----
 Run the pipeline (all unrecognised flags are forwarded to Snakemake):
-    python wagtail.py --use-conda -c 8 --configfile pipeline/config.yaml
+    python wagtail.py --use-conda -c 8 --configfile config.yaml
 
 Run for a single amplicon only (16S, 18S, ITS, or CO1):
-    python wagtail.py --amplicon 16S --use-conda -c 8 --configfile pipeline/config.yaml
-    python wagtail.py --amplicon ITS --use-conda -c 8 --configfile pipeline/config.yaml
+    python wagtail.py --amplicon 16S --use-conda -c 8 --configfile config.yaml
+    python wagtail.py --amplicon ITS --use-conda -c 8 --configfile config.yaml
 
 Re-map a finished run against a different database (runs the second half:
 mappy → end) using pipeline/wagtail_resume.smk. A resume READS the finished
@@ -20,7 +20,7 @@ run's 4_qiime/ and WRITES to a NEW run directory, so the original results stay
 intact and Snakemake does not just report "nothing to be done":
     # reads run/zymo/4_qiime/, writes run/zymo_gg2/
     python wagtail.py --resume --from-run zymo --run-name zymo_gg2 \
-        --amplicon 16S --use-conda -c 8 --configfile pipeline/config.yaml
+        --amplicon 16S --use-conda -c 8 --configfile config.yaml
   --from-run   MANDATORY on resume: the finished run to read 4_qiime/ from.
   --run-name   overrides config.yaml's run_name (where results are written).
                Must differ from --from-run.
@@ -31,18 +31,18 @@ intact and Snakemake does not just report "nothing to be done":
 
 Archive run outputs during cleanup (any combination):
     # final results only (0_/6_/7_) → <run>_final_results.zip
-    python wagtail.py --archive-result --use-conda -c 8 --configfile pipeline/config.yaml
+    python wagtail.py --archive-result --use-conda -c 8 --configfile config.yaml
     # selected intermediates (1-5) → <run>_intermediate.zip
     python wagtail.py --archive-intermediate all --use-conda -c 8 ...
     python wagtail.py --archive-intermediate 1,3,5 --use-conda -c 8 ...
     python wagtail.py --archive-intermediate 2 4   --use-conda -c 8 ...
     # everything (0_..7_) → <run>_all_results.zip
-    python wagtail.py --archive-all --use-conda -c 8 --configfile pipeline/config.yaml
+    python wagtail.py --archive-all --use-conda -c 8 --configfile config.yaml
 
 Stage 4 (4_qiime/) is KEPT by cleanup so any finished run can be resumed later.
 Pass --delete-4 to remove it too (leaner runs, but no resume without re-running
 Deblur):
-    python wagtail.py --delete-4 --use-conda -c 8 --configfile pipeline/config.yaml
+    python wagtail.py --delete-4 --use-conda -c 8 --configfile config.yaml
 
 Scan database directory for required files and validate taxonomy TSVs:
     python wagtail.py --check-db
@@ -74,7 +74,7 @@ SMK_FILE   = os.path.join(SMK_DIR, "wagtail.smk")
 SMK_RESUME = os.path.join(SMK_DIR, "wagtail_resume.smk")
 BIN_DIR    = os.path.join(BASE_DIR, "bin")
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 # ── database specification ────────────────────────────────────────────────────
 MARKERS = ["16S", "18S", "ITS", "CO1"]

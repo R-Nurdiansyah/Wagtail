@@ -9,7 +9,7 @@ run_name: "test_zymo"
 sample_list: "data/zymo.txt"
 
 #put your file map file here make sure it is two column with no header and just the accession number and absolute path to the file
-file_map: "data/zymo_file_map.txt"
+file_map: "data/zymo_filemap.txt"
 
 # Amplicon type (optional).
 # Leave commented out (or set to "all") to auto-detect per sample using
@@ -32,3 +32,12 @@ file_map: "data/zymo_file_map.txt"
 # Normal runs only (optional): let cleanup delete 4_qiime/ too. Default is to
 # keep it so the run can be resumed against another database. Same as --delete-4.
 #delete_4: false
+
+# Deblur speed limits (optional; 0 or absent = off).
+# deblur_max_trim_length caps the trim length (normally average read length - 10).
+#   Shorter trims mean fewer unique reads, which is what deblur's runtime scales
+#   with. Changes the ASV length, so keep it the same across runs you compare.
+# deblur_timeout_hours kills deblur for a sample after this long and records the
+#   sample as FAILED at deblur, so one pathological sample cannot hold a batch.
+#deblur_max_trim_length: 250
+#deblur_timeout_hours: 6

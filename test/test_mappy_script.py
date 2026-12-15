@@ -66,7 +66,7 @@ class TestMappyScript(unittest.TestCase):
 
         hits_map = {
             records[0][1]: [FakeHit('contigA', mapq=42)],
-            records[1][1]: [FakeHit(None, mapq=0, primary=False)],
+            records[1][1]: [],  # real mappy: unmapped read → no hits
         }
 
         with mock.patch('bin.mappy_script.mp.Aligner', return_value=FakeAligner(hits_map)) as mock_aligner:

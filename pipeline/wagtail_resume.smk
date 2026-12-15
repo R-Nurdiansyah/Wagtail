@@ -49,7 +49,7 @@
 # OPTIONAL CONFIG:
 #     previous_metadata  — path to the vanilla run's <run>_full_metadata.tsv.
 #
-# DATABASE: database/ must contain EXACTLY ONE <amplicon>_database* and at most
+# DATABASE: database/ must contain EXACTLY ONE <amplicon>_database* and exactly
 # one <amplicon>_taxonomy* file. resolve_reference.py returns "" on 0 or >1
 # matches, so a stale copy of the old database sitting next to the new one makes
 # every sample soft-fail. Run `wagtail.py --check-db --amplicon X` first.
@@ -72,7 +72,6 @@
 # entry point is hard-set to `mappy` (stage 5).
 
 import os
-from pathlib import Path
 
 # ── Directories ──────────────────────────────────────────────────────────────
 parent_dir = os.path.dirname(workflow.basedir)
@@ -140,47 +139,15 @@ else:
 # Entry stage is hard-set to `mappy` (stage 5) for now; see the header TODO for
 # the planned config["from_stage"] generalisation.
 
-# ── Archive options (shared with the main pipeline) ──────────────────────────
-def _truthy(v) -> bool:
-    return str(v).strip().lower() in {"1", "true", "yes", "on"}
-
-ARCHIVE_RESULT       = _truthy(config.get("archive_result", ""))
-ARCHIVE_ALL          = _truthy(config.get("archive_all", ""))
-ARCHIVE_INTERMEDIATE = str(config.get("archive_intermediate", "")).strip()
-
-def _archive_cli() -> str:
-    parts = []
-    if ARCHIVE_ALL:
-        parts.append("--archive-all")
-    if ARCHIVE_RESULT:
-        parts.append("--archive-result")
-    if ARCHIVE_INTERMEDIATE:
-        parts.append(f"--archive-intermediate {ARCHIVE_INTERMEDIATE}")
-    return " ".join(parts)
-
-# ── SQLite / paths ───────────────────────────────────────────────────────────
-# DETERMINISTIC log name (no datetime.now()): the cluster-generic executor
-# re-parses this .smk in every remote job, so a now()-based timestamp would
-# differ between the controller and a job that runs on a later day, breaking
-# cleanup's output check on multi-day runs (see main pipeline note).
-sql_log = f"{run_dir}/{run_name}/0_logs_wagtail/{run_name}_log.sql"
-
 full_metadata_out = f"{run_dir}/{run_name}/7_metadata/{run_name}_full_metadata.tsv"
 if PREVIOUS_METADATA and os.path.abspath(full_metadata_out) == PREVIOUS_METADATA:
     raise WorkflowError(
         f"previous_metadata must not be this run's own output "
         f"({full_metadata_out}); copy it elsewhere or use a different run_name.")
 
-def tmp_db(filename):  return f"{run_dir}/{run_name}/0_tmp/{filename}_log.sql"
-
-BASH_LIB = os.path.join(workflow.basedir, "wagtail_functions.sh")
-
-# Runtime reference resolver (same as main): reads <s>_marker.json + globs db_dir.
-RESOLVER    = f"{script_dir}/resolve_reference.py"
-marker_done = f"{run_dir}/{run_name}/1_marker_id/marker_id.done"
-
-def marker_json(filename: str) -> str:
-    return f"{run_dir}/{run_name}/1_marker_id/{filename}_marker.json"
+# ── Shared helpers + extract_taxonomy / gather_data / cleanup ────────────────
+QIIME_DIR = f"{source_dir}/4_qiime"   # the SOURCE run's stage 4 (read-only)
+include: "common.smk"
 
 # ── rule all ─────────────────────────────────────────────────────────────────
 rule all:
@@ -189,6 +156,7 @@ rule all:
         f"{run_dir}/{run_name}/7_metadata/{run_name}_full_metadata.tsv",
         sql_log
     localrule: True
+    default_target: True   # common.smk's rules are defined before this one
 
 # ── prepare_markers ──────────────────────────────────────────────────────────
 # Write a forced OK marker JSON (reference = DB_<amplicon>) for every sample so
@@ -294,69 +262,6 @@ rule mappy:
         exit 0
         """
 
-# ── extract_taxonomy (unchanged from main; upstream mappy logged this run) ────
-rule extract_taxonomy:
-    group: "wagtail"
-    input:
-        align = f"{run_dir}/{run_name}/5_taxonomy_wagtail/{{filename}}/{{filename}}_alignment.tsv",
-        table = f"{source_dir}/4_qiime/{{filename}}/{{filename}}_table_edit.tsv",
-    output:
-        condensed = f"{run_dir}/{run_name}/6_condensed_wagtail/{{filename}}_condensed.tsv"
-    wildcard_constraints:
-        filename = r"[^\.]+"
-    params:
-        script      = f"{script_dir}/extract_taxonomy.py",
-        resolver    = RESOLVER,
-        marker_json = lambda wc: marker_json(wc.filename),
-        db_dir      = db_dir,
-        sample      = "{filename}",
-        sqlite_db   = lambda wc: tmp_db(wc.filename),
-        rule_name   = "extract_taxonomy",
-        upstream    = "mappy",
-        logger      = f"{script_dir}/wagtail_sqlite_logger.py",
-        checker     = f"{script_dir}/check_sqlite_status.py",
-        annotation  = f"{script_dir}/error_annotation.py",
-        bash_lib    = BASH_LIB
-    conda:
-        "envs/mappy.yaml"
-    log:
-        f"{run_dir}/{run_name}/0_logs_wagtail/{{filename}}/extract_taxonomy.log"
-    threads: 1
-    resources:
-        mem_mb  = 160,
-        runtime = "1h"
-    shell:
-        r"""
-        source {params.bash_lib}
-        LOGGER={params.logger}
-        CHECKER={params.checker}
-        wagtail_check_upstream {params.sqlite_db} {wildcards.filename} {params.upstream} \
-            "{output.condensed}" \
-            && touch {output.condensed} \
-            && wagtail_log_fail {params.sqlite_db} {wildcards.filename} {params.rule_name} {log} {params.annotation} \
-            && wagtail_cleanup {log} && exit 0
-
-        REF=$(python {params.resolver} \
-            --marker-json {params.marker_json} --db-dir {params.db_dir} \
-            --kind taxonomy --what path)
-
-        set +e
-        if [[ -n "$REF" ]]; then
-            python {params.script} -i {input.align} -t {input.table} -r "$REF" \
-                -o {output.condensed} -s {params.sample} &> {log}
-        else
-            python {params.script} -i {input.align} -t {input.table} \
-                -o {output.condensed} -s {params.sample} &> {log}
-        fi
-        status=$?
-        set -e
-
-        wagtail_handle_status $status {params.sqlite_db} {wildcards.filename} {params.rule_name} {log} {params.annotation} \
-            "{output.condensed}"
-        wagtail_cleanup {log}
-        exit 0
-        """
-
 # ── metadata_creation (resume variant) ───────────────────────────────────────
 # Upstream is mappy (not qiime_stats). QC/deblur columns are recovered from the
 # optional previous full metadata by wagtail_metadata_resume.py; without it the
@@ -421,90 +326,4 @@ rule metadata_creation:
         fi
         wagtail_cleanup {log}
         exit 0
-        """
-
-# ── gather_data (localrule fan-in, same as main) ─────────────────────────────
-rule gather_data:
-    localrule: True
-    input:
-        metadata  = expand(f"{run_dir}/{run_name}/7_metadata/{{filename}}/{{filename}}_metadata.tsv", filename=filenames),
-        community = expand(f"{run_dir}/{run_name}/6_condensed_wagtail/{{filename}}_condensed.tsv",    filename=filenames)
-    output:
-        gathered = f"{run_dir}/{run_name}/0_logs_wagtail/all_samples.done"
-    shell:
-        "mkdir -p $(dirname {output.gathered}) && touch {output.gathered}"
-
-# ── cleanup (same logic as main) ─────────────────────────────────────────────
-rule cleanup:
-    group: "cleanup"
-    input:
-        gathered = f"{run_dir}/{run_name}/0_logs_wagtail/all_samples.done"
-    output:
-        merged        = sql_log,
-        cleanup_done  = f"{run_dir}/{run_name}/0_logs_wagtail/cleanup_done.txt",
-        full_metadata = f"{run_dir}/{run_name}/7_metadata/{run_name}_full_metadata.tsv"
-    params:
-        merge_script   = f"{script_dir}/sql_merge.py",
-        target         = lambda w, output: str(Path(output.merged).parent.parent),
-        tmpdir         = lambda w, output: str(Path(output.merged).parent.parent / "0_tmp"),
-        metadata_dir   = f"{run_dir}/{run_name}/7_metadata",
-        archive_script = f"{script_dir}/wagtail_archive.py",
-        archive_cli    = _archive_cli(),
-        run_name       = run_name
-    conda:
-        "envs/mappy.yaml"
-    log:
-        merger        = f"{run_dir}/{run_name}/0_logs_wagtail/merger.log",
-        cleaning      = f"{run_dir}/{run_name}/0_logs_wagtail/cleaning.log",
-        archive       = f"{run_dir}/{run_name}/0_logs_wagtail/archive.log",
-        full_metadata = f"{run_dir}/{run_name}/0_logs_wagtail/full_metadata.log"
-    threads: 1
-    resources:
-        mem_mb  = 2000,
-        runtime = "2h"
-    shell:
-        r"""
-        # Same logic as the main pipeline's cleanup (ARG_MAX-safe: no per-sample
-        # file lists on the command line). No special-casing is needed here: this
-        # is the OUTPUT run, and the source run's 4_qiime/ is elsewhere.
-        python {params.merge_script} {output.merged} {params.tmpdir} &> {log.merger}
-        sleep 2
-
-        # Same deterministic header as the main pipeline: the sorted file list is
-        # materialised once, then read from disk for BOTH the header and the
-        # bodies, so the header always comes from the file that supplies the first
-        # body row. Reading from a file (not a pipe) also cannot SIGPIPE `sort`
-        # under `set -o pipefail` at large sample counts. Still ARG_MAX-safe.
-        (
-            meta_list=$(mktemp)
-            find {params.metadata_dir} -mindepth 2 -name '*_metadata.tsv' -type f \
-                | sort > "$meta_list"
-            if [[ -s "$meta_list" ]]; then
-                IFS= read -r first_meta < "$meta_list"
-                head -n 1 "$first_meta" > {output.full_metadata}
-                while IFS= read -r f; do tail -n +2 -q "$f"; done < "$meta_list" \
-                    >> {output.full_metadata}
-            else
-                : > {output.full_metadata}
-            fi
-            rm -f "$meta_list"
-        ) &> {log.full_metadata}
-
-        rm -rf {params.tmpdir}
-        if [[ -n "{params.archive_cli}" ]]; then
-            python {params.archive_script} \
-                --run-dir  {params.target} \
-                --run-name {params.run_name} \
-                {params.archive_cli} \
-                &> {log.archive}
-        else
-            echo "No archiving requested" &> {log.archive}
-        fi
-
-        # Safe to delete unconditionally, as in main: this is the OUTPUT run, which
-        # holds only 1_marker_id/ and 5_taxonomy_wagtail/ from this resume. The
-        # source run's 4_qiime/ lives in a different directory and is never touched.
-        rm -rf {params.target}/[1-5]_*
-        touch {output.cleanup_done}
-        echo "Cleanup completed" &> {log.cleaning}
         """

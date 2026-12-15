@@ -52,7 +52,6 @@ import glob
 import csv
 import json
 from functools import lru_cache
-from pathlib import Path
 
 # ── Directories ──────────────────────────────────────────────────────────────
 parent_dir = os.path.dirname(workflow.basedir)
@@ -83,66 +82,16 @@ if FORCED_AMPLICON not in _VALID_AMPLICONS:
     )
 AUTO_DETECT = FORCED_AMPLICON == "ALL"   # convenience flag
 
-# ── Archive options (set from wagtail.py --archive-* flags) ───────────────────
-def _truthy(v) -> bool:
-    return str(v).strip().lower() in {"1", "true", "yes", "on"}
+# ── Shared helpers + extract_taxonomy / gather_data / cleanup ─────────────────
+QIIME_DIR = f"{run_dir}/{run_name}/4_qiime"   # this run's own stage 4
+include: "common.smk"
 
-ARCHIVE_RESULT       = _truthy(config.get("archive_result", ""))   # zip 0_/6_/7_
-ARCHIVE_ALL          = _truthy(config.get("archive_all", ""))      # zip 0_..7_
-ARCHIVE_INTERMEDIATE = str(config.get("archive_intermediate", "")).strip()  # "" | "all" | "1,3,5"
-
-# Stage 4 (4_qiime/) is the --resume bundle, so cleanup KEEPS it by default:
-# otherwise re-mapping a finished run against another database would require
-# having predicted that need before the first run. --delete-4 opts out for
-# leaner runs (the rep-seq FASTAs are the bulk at high sample counts).
-DELETE_4 = _truthy(config.get("delete_4", ""))
-
-def _archive_cli() -> str:
-    """Build the wagtail_archive.py flag string for the configured options. Empty = no archiving."""
-    parts = []
-    if ARCHIVE_ALL:
-        parts.append("--archive-all")
-    if ARCHIVE_RESULT:
-        parts.append("--archive-result")
-    if ARCHIVE_INTERMEDIATE:
-        parts.append(f"--archive-intermediate {ARCHIVE_INTERMEDIATE}")
-    return " ".join(parts)
-
-# ── Timestamp / SQLite ───────────────────────────────────────────────────
-# DETERMINISTIC name — must NOT depend on datetime.now(). The cluster-generic
-# executor re-parses this .smk inside every remote job, so a now()-based
-# timestamp differs between the controller's parse and a job that runs on a
-# later day. On a multi-day run the cleanup job would write
-# {run_name}_<jobdate>_log.sql while the controller expects
-# {run_name}_<controllerdate>_log.sql → MissingOutputException (and cleanup,
-# having already deleted intermediates / archived, is falsely marked failed).
-# {run_name} is unique per batch; the file's own mtime carries the date.
-sql_log = f"{run_dir}/{run_name}/0_logs_wagtail/{run_name}_log.sql"
-
-# ── Shared path helpers (called from params) ──────────────────────────────────
+# ── Main-only path helpers (called from params) ───────────────────────────────
 def log_dir(filename):
     return f"{run_dir}/{run_name}/0_logs_wagtail/{filename}"
 
-def tmp_db(filename):
-    return f"{run_dir}/{run_name}/0_tmp/{filename}_log.sql"
-
 def tmp_dir(filename):
     return f"{run_dir}/{run_name}/0_tmp/{filename}"
-
-# Path to the shared bash helper library (generated alongside this .smk)
-BASH_LIB = os.path.join(workflow.basedir, "wagtail_functions.sh")
-
-# ── Marker / reference helpers ────────────────────────────────────────────────
-# marker_id writes one _marker.json per sample plus a single batch sentinel (marker_done).
-# Single batch sentinel produced by rule marker_id (avoids huge sample to overflow ARG_MAX when the job is submitted to the cluster).
-marker_done = f"{run_dir}/{run_name}/1_marker_id/marker_id.done"
-
-def marker_json(filename: str) -> str:
-    """Path to a sample's _marker.json (read at runtime by resolve_reference.py)."""
-    return f"{run_dir}/{run_name}/1_marker_id/{filename}_marker.json"
-
-# Runtime reference resolver — called from deblur / mappy / extract_taxonomy.
-RESOLVER = f"{script_dir}/resolve_reference.py"
 
 @lru_cache(maxsize=None)
 def _resolve(marker: str, db_dir: str, pattern: str) -> str:
@@ -169,6 +118,7 @@ rule all:
         f"{run_dir}/{run_name}/7_metadata/{run_name}_full_metadata.tsv",
         sql_log
     localrule: True
+    default_target: True   # common.smk's rules are defined before this one
 
 # ── marker_id (batched) ───────────────────────────────────────────────────────
 # Pre-flight QC for the WHOLE sample list in a single job. identify_amplicon.py
@@ -468,6 +418,9 @@ rule deblur:
         resolver    = RESOLVER,
         marker_json = lambda wc: marker_json(wc.filename),
         db_dir      = db_dir,
+        # Optional speed limits (config.yaml); 0 = off, i.e. the v1.2 behaviour.
+        max_trim    = int(config.get("deblur_max_trim_length", 0) or 0),
+        timeout_h   = float(config.get("deblur_timeout_hours", 0) or 0),
         sqlite_db = lambda wc: tmp_db(wc.filename),
         rule_name = "deblur",
         upstream  = "import_and_qc",
@@ -512,6 +465,8 @@ rule deblur:
             -r {output.representative} -a {output.table} -s {output.stats} \
             --marker    "$MARKER" \
             --reference "$REF" \
+            --max-trim-length {params.max_trim} \
+            --timeout-hours   {params.timeout_h} \
             &> {log}
         status=$?
         set -e
@@ -680,76 +635,6 @@ rule mappy:
         exit 0
         """
 
-# ── extract_taxonomy ──────────────────────────────────────────────────────────
-rule extract_taxonomy:
-    group: "wagtail"
-    input:
-        align       = f"{run_dir}/{run_name}/5_taxonomy_wagtail/{{filename}}/{{filename}}_alignment.tsv",
-        table       = f"{run_dir}/{run_name}/4_qiime/{{filename}}/{{filename}}_table_edit.tsv",
-    output:
-        condensed = f"{run_dir}/{run_name}/6_condensed_wagtail/{{filename}}_condensed.tsv"
-    wildcard_constraints:
-        filename = r"[^\.]+"
-    params:
-        script      = f"{script_dir}/extract_taxonomy.py",
-        resolver    = RESOLVER,
-        marker_json = lambda wc: marker_json(wc.filename),
-        db_dir      = db_dir,
-        sample    = "{filename}",
-        sqlite_db = lambda wc: tmp_db(wc.filename),
-        rule_name = "extract_taxonomy",
-        upstream  = "mappy",
-        logger    = f"{script_dir}/wagtail_sqlite_logger.py",
-        checker   = f"{script_dir}/check_sqlite_status.py",
-        annotation= f"{script_dir}/error_annotation.py",
-        bash_lib  = BASH_LIB
-    conda:
-        "envs/mappy.yaml"
-    log:
-        f"{run_dir}/{run_name}/0_logs_wagtail/{{filename}}/extract_taxonomy.log"
-    benchmark:
-        f"{run_dir}/{run_name}/0_logs_wagtail/{{filename}}/extract_taxonomy.benchmark.log"
-    threads: 1
-    resources:
-        mem_mb  = 160,
-        runtime = "1h"
-    shell:
-        r"""
-        source {params.bash_lib}
-        LOGGER={params.logger}
-        CHECKER={params.checker}
-        wagtail_check_upstream {params.sqlite_db} {wildcards.filename} {params.upstream} \
-            "{output.condensed}" \
-            && touch {output.condensed} \
-            && wagtail_log_fail {params.sqlite_db} {wildcards.filename} {params.rule_name} {log} {params.annotation} \
-            && wagtail_cleanup {log} && exit 0
-
-        # Resolve the taxonomy reference at runtime; pass -r only when one exists.
-        REF=$(python {params.resolver} \
-            --marker-json {params.marker_json} --db-dir {params.db_dir} \
-            --kind taxonomy --what path)
-
-        set +e
-        if [[ -n "$REF" ]]; then
-            python {params.script} \
-                -i {input.align} -t {input.table} -r "$REF" \
-                -o {output.condensed} -s {params.sample} \
-                &> {log}
-        else
-            python {params.script} \
-                -i {input.align} -t {input.table} \
-                -o {output.condensed} -s {params.sample} \
-                &> {log}
-        fi
-        status=$?
-        set -e
-
-        wagtail_handle_status $status {params.sqlite_db} {wildcards.filename} {params.rule_name} {log} {params.annotation} \
-            "{output.condensed}"
-        wagtail_cleanup {log}
-        exit 0
-        """
-
 # ── qiime_stats ───────────────────────────────────────────────────────────────
 rule qiime_stats:
     group: "wagtail"
@@ -894,106 +779,3 @@ rule metadata_creation:
         exit 0
         """
 
-# ── gather_data ───────────────────────────────────────────────────────────────
-# Wide fan-in over every sample's two final per-sample outputs, collapsed into a single `all_samples.done` sentinel.
-# `localrule` so it runs inside the Snakemake controller.
-rule gather_data:
-    localrule: True
-    input:
-        metadata  = expand(f"{run_dir}/{run_name}/7_metadata/{{filename}}/{{filename}}_metadata.tsv", filename=filenames),
-        community = expand(f"{run_dir}/{run_name}/6_condensed_wagtail/{{filename}}_condensed.tsv",    filename=filenames)
-    output:
-        gathered = f"{run_dir}/{run_name}/0_logs_wagtail/all_samples.done"
-    shell:
-        "mkdir -p $(dirname {output.gathered}) && touch {output.gathered}"
-
-# ── cleanup ───────────────────────────────────────────────────────────────────
-rule cleanup:
-    group: "cleanup"
-    input:
-        # Gate on gather_data's single sentinel — NOT the per-sample file lists
-        gathered = f"{run_dir}/{run_name}/0_logs_wagtail/all_samples.done"
-    output:
-        merged        = sql_log,
-        cleanup_done  = f"{run_dir}/{run_name}/0_logs_wagtail/cleanup_done.txt",
-        full_metadata = f"{run_dir}/{run_name}/7_metadata/{run_name}_full_metadata.tsv"
-    params:
-        merge_script   = f"{script_dir}/sql_merge.py",
-        target         = lambda w, output: str(Path(output.merged).parent.parent),
-        tmpdir         = lambda w, output: str(Path(output.merged).parent.parent / "0_tmp"),
-        metadata_dir   = f"{run_dir}/{run_name}/7_metadata",
-        archive_script = f"{script_dir}/wagtail_archive.py",
-        archive_cli    = _archive_cli(),     # "" → no archiving requested
-        run_name       = run_name,
-        delete_4       = "1" if DELETE_4 else "0"
-    conda:
-        "envs/mappy.yaml"
-    log:
-        merger       = f"{run_dir}/{run_name}/0_logs_wagtail/merger.log",
-        cleaning     = f"{run_dir}/{run_name}/0_logs_wagtail/cleaning.log",
-        archive      = f"{run_dir}/{run_name}/0_logs_wagtail/archive.log",
-        full_metadata= f"{run_dir}/{run_name}/0_logs_wagtail/full_metadata.log"
-    threads: 1
-    resources:
-        mem_mb  = 2000,
-        runtime = "2h"
-    shell:
-        r"""
-
-        # Step 1: Merge per-sample SQLite logs (script globs 0_tmp/*_log.sql)
-        python {params.merge_script} {output.merged} {params.tmpdir} &> {log.merger}
-        sleep 2
-
-        # Step 2: Merge per-sample metadata into one file.
-        #   The sorted file list is materialised ONCE into a temp file, then read
-        #   from disk for both the header and the bodies. That fixes two things:
-        #     - the header now comes from the SAME file that supplies the first
-        #       body row (previously `find -print -quit` picked an arbitrary file
-        #       in directory order while bodies were sorted — if per-sample column
-        #       sets ever diverge, the header silently mismatches the rows);
-        #     - reading from a file, not a pipe, cannot SIGPIPE `sort` under
-        #       `set -o pipefail` at large sample counts (the old failure mode
-        #       that made cleanup fail silently).
-        #   Still ARG_MAX-safe: no path list ever reaches a command line.
-        (
-            meta_list=$(mktemp)
-            find {params.metadata_dir} -mindepth 2 -name '*_metadata.tsv' -type f \
-                | sort > "$meta_list"
-            if [[ -s "$meta_list" ]]; then
-                IFS= read -r first_meta < "$meta_list"
-                head -n 1 "$first_meta" > {output.full_metadata}
-                while IFS= read -r f; do tail -n +2 -q "$f"; done < "$meta_list" \
-                    >> {output.full_metadata}
-            else
-                : > {output.full_metadata}
-            fi
-            rm -f "$meta_list"
-        ) &> {log.full_metadata}
-
-        # Step 3: Drop the scratch dir, then (optionally) archive. 0_tmp is
-        #         removed first so it never lands in a 0_ archive; the 1-5
-        #         intermediates are still present here for --archive-intermediate
-        #         / --archive-all.
-        rm -rf {params.tmpdir}
-        if [[ -n "{params.archive_cli}" ]]; then
-            python {params.archive_script} \
-                --run-dir  {params.target} \
-                --run-name {params.run_name} \
-                {params.archive_cli} \
-                &> {log.archive}
-        else
-            echo "No archiving requested" &> {log.archive}
-        fi
-
-        # Step 4: Delete the intermediate stage directories. 4_qiime/ is spared —
-        # it is the --resume bundle, and keeping it means any finished run can be
-        # re-mapped against a different database later without re-running Deblur.
-        rm -rf {params.target}/1_* {params.target}/2_* {params.target}/3_* {params.target}/5_*
-        if [[ "{params.delete_4}" == "1" ]]; then
-            rm -rf {params.target}/4_*
-            echo "Cleanup completed (4_qiime deleted: --delete-4; this run can no longer be resumed)" &> {log.cleaning}
-        else
-            echo "Cleanup completed (4_qiime kept for --resume; pass --delete-4 to remove)" &> {log.cleaning}
-        fi
-        touch {output.cleanup_done}
-        """

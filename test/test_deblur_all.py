@@ -150,6 +150,28 @@ class TestDeblurDispatch(unittest.TestCase):
         cmd = _run_deblur("ITS", avg_read_length=200, mock_run=mock_run)
         self.assertIn("--p-trim-length 190", cmd)
 
+    # ── optional speed limits ─────────────────────────────────────────────────
+
+    @patch("bin.deblur_all.subprocess.run")
+    def test_max_trim_length_caps_long_reads(self, mock_run):
+        deblur("in.qza", 300, 1, "r.qza", "t.qza", "s.qza", "", "16S", max_trim_length=250)
+        self.assertIn("--p-trim-length 250", mock_run.call_args[0][0])
+
+    @patch("bin.deblur_all.subprocess.run")
+    def test_max_trim_length_leaves_short_reads_alone(self, mock_run):
+        deblur("in.qza", 160, 1, "r.qza", "t.qza", "s.qza", "", "16S", max_trim_length=250)
+        self.assertIn("--p-trim-length 150", mock_run.call_args[0][0])
+
+    @patch("bin.deblur_all.subprocess.run")
+    def test_no_timeout_by_default(self, mock_run):
+        cmd = _run_deblur("16S", mock_run=mock_run)
+        self.assertFalse(cmd.startswith("timeout"))
+
+    @patch("bin.deblur_all.subprocess.run")
+    def test_timeout_wraps_command(self, mock_run):
+        deblur("in.qza", 160, 1, "r.qza", "t.qza", "s.qza", "", "16S", timeout_hours=1.5)
+        self.assertTrue(mock_run.call_args[0][0].startswith("timeout -k 60 5400 qiime deblur"))
+
     # ── required QIIME2 flags present ─────────────────────────────────────────
 
     @patch("bin.deblur_all.subprocess.run")
